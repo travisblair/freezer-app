@@ -13,9 +13,9 @@ function formatAction(log: AuditLog): string {
     const details = JSON.parse(log.details || "{}");
     switch (log.action) {
       case "scan":
-        return `scanned ${details.mode === "decrement" ? "−" : "+"}${details.quantity} in ${details.shelf || "?"}`;
+        return `scanned ${details.mode === "decrement" ? "−" : "+"}${details.quantity} ${log.entity_name || "item"} in ${details.shelf || "?"}`;
       case "restock":
-        return `restocked +${details.quantity} in ${details.shelf || "?"}`;
+        return `restocked +${details.quantity} ${log.entity_name || "item"} in ${details.shelf || "?"}`;
       case "create":
         return `added ${log.entity_name}`;
       case "update":
@@ -29,9 +29,9 @@ function formatAction(log: AuditLog): string {
       case "link_barcode":
         return `linked barcode to ${log.entity_name}`;
       case "move":
-        return `moved ${log.entity_name} (${details.qty}) from shelf ${details.from_shelf} → ${details.to_shelf}`;
+        return `moved ${log.entity_name} (${details.qty}) from ${details.from_shelf} → ${details.to_shelf}`;
       case "set_count":
-        return `set count to ${details.count}`;
+        return `set count to ${details.count} for ${log.entity_name || "item"}`;
       case "shelf_create":
         return `created shelf "${log.entity_name}"`;
       case "shelf_update":

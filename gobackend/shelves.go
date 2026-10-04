@@ -265,7 +265,14 @@ func handleSetShelfCount(db *gorm.DB) http.HandlerFunc {
 			}
 			return
 		}
-		logAudit(db, r, "set_count", "item_shelf", is.ID, fmt.Sprintf("itemShelf %d", is.ID),
+		entityName := fmt.Sprintf("item %d", is.ItemID)
+		var item Item
+		if err := db.First(&item, is.ItemID).Error; err != nil {
+			GetLogger().Error("set_count audit: item %d name lookup failed: %v", is.ItemID, err)
+		} else {
+			entityName = item.Name
+		}
+		logAudit(db, r, "set_count", "item_shelf", is.ID, entityName,
 			auditDetails(map[string]any{"count": *body.Count}))
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"id":    is.ID,
@@ -298,9 +305,10 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 		}
 
 		var qty int
+		var src, tgt Shelf
+		var itemName string
 		err := db.Transaction(func(tx *gorm.DB) error {
 			// Validate source and target shelves exist
-			var src, tgt Shelf
 			if err := tx.First(&src, body.SourceShelfID).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					return fmt.Errorf("%w: source", ErrShelfNotFound)
@@ -318,6 +326,14 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 			if err := tx.Where("item_id = ? AND shelf_id = ?", body.ItemID, body.SourceShelfID).First(&source).Error; err != nil {
 				return err
 			}
+
+			// Load the item name for the audit trail (the source row FK
+			// guarantees the item exists).
+			var it Item
+			if err := tx.First(&it, body.ItemID).Error; err != nil {
+				return err
+			}
+			itemName = it.Name
 
 			// Reject requests that ask for more than available
 			if body.Quantity > source.Count {
@@ -365,8 +381,8 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		logAudit(db, r, "move", "item", body.ItemID, fmt.Sprintf("item %d", body.ItemID),
-			auditDetails(map[string]any{"qty": qty, "from_shelf": body.SourceShelfID, "to_shelf": body.TargetShelfID}))
+		logAudit(db, r, "move", "item", body.ItemID, itemName,
+			auditDetails(map[string]any{"qty": qty, "from_shelf": src.Name, "to_shelf": tgt.Name}))
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"moved": qty,

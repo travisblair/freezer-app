@@ -1296,6 +1296,26 @@ func TestMoveItemBetweenShelves(t *testing.T) {
 		t.Fatalf("expected moved 3, got %v", mv["moved"])
 	}
 
+	// Audit trail: move must record the item name and shelf NAMES (not ids).
+	db := OpenDB()
+	var moveLogs []AuditLog
+	if err := db.Where("action = ? AND entity_id = ?", "move", item.ID).Find(&moveLogs).Error; err != nil {
+		t.Fatalf("audit query failed: %v", err)
+	}
+	if len(moveLogs) != 1 {
+		t.Fatalf("expected exactly 1 move audit row, got %d", len(moveLogs))
+	}
+	if moveLogs[0].EntityName != "Move Me" {
+		t.Fatalf("expected entity_name %q, got %q", "Move Me", moveLogs[0].EntityName)
+	}
+	var moveDet map[string]interface{}
+	if err := json.Unmarshal([]byte(moveLogs[0].Details), &moveDet); err != nil {
+		t.Fatalf("move audit details not valid JSON: %v", err)
+	}
+	if moveDet["from_shelf"] != "Shelf 1" || moveDet["to_shelf"] != "Shelf 2" {
+		t.Fatalf("expected shelf names in move details, got from=%v to=%v", moveDet["from_shelf"], moveDet["to_shelf"])
+	}
+
 	// Verify item now has 2 on Shelf 1 and 3 on Shelf 2
 	req, _ := http.NewRequest("GET", ts.URL+"/api/items?showOutOfStock=true", nil)
 	req.AddCookie(authCookie())
@@ -1342,6 +1362,59 @@ func TestSetShelfCountToZero(t *testing.T) {
 	decodeJSON(t, resp, &sc)
 	if int(sc["count"].(float64)) != 0 {
 		t.Fatalf("expected count 0, got %v", sc["count"])
+	}
+
+	// Audit trail: set_count must record the item NAME, not "itemShelf N".
+	db := OpenDB()
+	var scLogs []AuditLog
+	// Scope by entity_id (the item_shelf row id): the test DB is shared
+	// across the package run and other tests write set_count rows too.
+	if err := db.Where("action = ? AND entity_id = ?", "set_count", shelfID).Find(&scLogs).Error; err != nil {
+		t.Fatalf("audit query failed: %v", err)
+	}
+	if len(scLogs) != 1 || scLogs[0].EntityName != "Zero Count" {
+		t.Fatalf("expected 1 set_count audit row with entity_name %q, got %+v", "Zero Count", scLogs)
+	}
+}
+
+// ── Delete by barcode: audit records the item NAME ─────────────────────
+
+func TestDeleteByBarcodeAuditUsesItemName(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Bye Bye", "barcode": "1234567890123", "quantity": 2, "shelfId": 1,
+	}, true)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create fixture: expected 201, got %d", resp.StatusCode)
+	}
+	var item Item
+	decodeJSON(t, resp, &item)
+
+	resp = doJSON(t, ts, "DELETE", "/api/item/1234567890123", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete by barcode: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	db := OpenDB()
+	var logs []AuditLog
+	if err := db.Where("action = ? AND entity_id = ?", "delete", item.ID).Find(&logs).Error; err != nil {
+		t.Fatalf("audit query failed: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected exactly 1 delete audit row, got %d", len(logs))
+	}
+	if logs[0].EntityName != "Bye Bye" {
+		t.Fatalf("expected entity_name %q, got %q", "Bye Bye", logs[0].EntityName)
+	}
+	var det map[string]interface{}
+	if err := json.Unmarshal([]byte(logs[0].Details), &det); err != nil {
+		t.Fatalf("delete audit details not valid JSON: %v", err)
+	}
+	if det["barcode"] != "1234567890123" {
+		t.Fatalf("expected details to keep the barcode, got %v", det["barcode"])
 	}
 }
 

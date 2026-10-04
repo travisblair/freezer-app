@@ -641,7 +641,14 @@ func handleDeleteByBarcode(db *gorm.DB) http.HandlerFunc {
 			errorJSON(w, http.StatusInternalServerError, "delete failed")
 			return
 		}
-		logAudit(db, r, "delete", "item", link.ItemID, barcode,
+		entityName := barcode
+		var item Item
+		if err := db.First(&item, link.ItemID).Error; err != nil {
+			GetLogger().Error("deleteByBarcode audit: item %d name lookup failed: %v", link.ItemID, err)
+		} else {
+			entityName = item.Name
+		}
+		logAudit(db, r, "delete", "item", link.ItemID, entityName,
 			auditDetails(map[string]any{"barcode": barcode}))
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	}

@@ -227,7 +227,9 @@ export const api = {
     const params = new URLSearchParams();
     if (since) params.set("since", since);
     params.set("limit", String(limit));
-    params.set("actions", "create,delete,bulk_delete,hard_delete");
+    // Deliberately unfiltered: the feed must show EVERY audited action.
+    // A hardcoded actions whitelist here hid restocks — the audit rows
+    // existed in the DB, the UI just never asked for them.
     return request<AuditLog[]>(`/notifications?${params.toString()}`);
   },
 
