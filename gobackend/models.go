@@ -13,6 +13,11 @@ type Item struct {
 	Name      string        `gorm:"not null" json:"name"`
 	Barcodes  []ItemBarcode `gorm:"foreignKey:ItemID" json:"barcodes,omitempty"`
 	Shelves   []ItemShelf   `gorm:"foreignKey:ItemID" json:"shelves,omitempty"`
+	// LastShelfID remembers where this item was last seen (scan, restock,
+	// move, set-count). Read only when the item is out of stock (zero
+	// ItemShelf rows) so a restock scan lands back on its home shelf.
+	// Nullable: items predating this column have no memory.
+	LastShelfID *uint `gorm:"index" json:"lastShelfId,omitempty"`
 }
 
 // ItemBarcode links a barcode to an inventory item.

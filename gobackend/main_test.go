@@ -1886,3 +1886,191 @@ func TestAuditJSONIsValid(t *testing.T) {
 	}
 	t.Fatal("audit log for created item not found")
 }
+
+// ── LastShelfID (remembered shelf for out-of-stock restocks) ────────────
+
+func TestCreateSetsLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	// Shelf 2
+	resp := doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+
+	resp = doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Create LSS", "barcode": "LSS-CREATE", "quantity": 2, "shelfId": s2.ID,
+	}, true)
+	var item Item
+	decodeJSON(t, resp, &item)
+	if item.LastShelfID == nil || *item.LastShelfID != s2.ID {
+		t.Fatalf("expected lastShelfId %d after create, got %v", s2.ID, item.LastShelfID)
+	}
+}
+
+func TestScanSetsLastShelfIDAndSurvivesZero(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Scan LSS", "barcode": "LSS-SCAN", "quantity": 2, "shelfId": 1,
+	}, true)
+
+	resp := doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+
+	// Scan onto shelf 2 → remembered shelf becomes 2
+	resp = doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-SCAN", "mode": "increment", "quantity": 1, "shelfId": s2.ID,
+	}, true)
+	var result map[string]interface{}
+	decodeJSON(t, resp, &result)
+	it := result["item"].(map[string]interface{})
+	if got, ok := it["lastShelfId"].(float64); !ok || uint(got) != s2.ID {
+		t.Fatalf("expected lastShelfId %d after scan, got %v", s2.ID, it["lastShelfId"])
+	}
+
+	// Decrement shelf 2 back to zero — the row is deleted, but the memory
+	// must survive so a future restock scan lands back on shelf 2.
+	resp = doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-SCAN", "mode": "decrement", "quantity": 1, "shelfId": s2.ID,
+	}, true)
+	decodeJSON(t, resp, &result)
+	it = result["item"].(map[string]interface{})
+	if got, ok := it["lastShelfId"].(float64); !ok || uint(got) != s2.ID {
+		t.Fatalf("expected lastShelfId %d to survive decrement-to-zero, got %v", s2.ID, it["lastShelfId"])
+	}
+}
+
+func TestLookupReturnsLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Lookup LSS", "barcode": "LSS-LOOKUP", "quantity": 2, "shelfId": 1,
+	}, true)
+	resp := doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+	doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-LOOKUP", "mode": "increment", "quantity": 1, "shelfId": s2.ID,
+	}, true)
+
+	resp = doJSON(t, ts, "GET", "/api/item/LSS-LOOKUP", nil, true)
+	var lookup map[string]interface{}
+	decodeJSON(t, resp, &lookup)
+	it := lookup["item"].(map[string]interface{})
+	if got, ok := it["lastShelfId"].(float64); !ok || uint(got) != s2.ID {
+		t.Fatalf("expected lastShelfId %d from lookup, got %v", s2.ID, it["lastShelfId"])
+	}
+}
+
+func TestLookupClearsDanglingLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Dangle LSS", "barcode": "LSS-DANGLE", "quantity": 2, "shelfId": 1,
+	}, true)
+	resp := doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+	doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-DANGLE", "mode": "increment", "quantity": 1, "shelfId": s2.ID,
+	}, true)
+
+	// Delete shelf 2 (moves its rows to the default shelf). The remembered
+	// pointer now dangles and lookup must present it as absent, so the
+	// scanner falls back instead of sending a dead shelfId.
+	resp = doJSON(t, ts, "DELETE", fmt.Sprintf("/api/shelf/%d", s2.ID), nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting shelf 2, got %d", resp.StatusCode)
+	}
+
+	resp = doJSON(t, ts, "GET", "/api/item/LSS-DANGLE", nil, true)
+	var lookup map[string]interface{}
+	decodeJSON(t, resp, &lookup)
+	it := lookup["item"].(map[string]interface{})
+	if _, has := it["lastShelfId"]; has {
+		t.Fatalf("expected dangling lastShelfId to be cleared from lookup, got %v", it["lastShelfId"])
+	}
+}
+
+func TestMoveSetsLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Move LSS", "barcode": "LSS-MOVE", "quantity": 2, "shelfId": 1,
+	}, true)
+	var item Item
+	decodeJSON(t, resp, &item)
+
+	resp = doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+
+	resp = doJSON(t, ts, "POST", "/api/item-shelf/move", map[string]interface{}{
+		"itemId": item.ID, "sourceShelfId": 1, "targetShelfId": s2.ID, "quantity": 1,
+	}, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on move, got %d", resp.StatusCode)
+	}
+
+	resp = doJSON(t, ts, "GET", "/api/item/LSS-MOVE", nil, true)
+	var lookup map[string]interface{}
+	decodeJSON(t, resp, &lookup)
+	it := lookup["item"].(map[string]interface{})
+	if got, ok := it["lastShelfId"].(float64); !ok || uint(got) != s2.ID {
+		t.Fatalf("expected lastShelfId %d after move, got %v", s2.ID, it["lastShelfId"])
+	}
+}
+
+func TestSetShelfCountSetsLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Count LSS", "barcode": "LSS-COUNT", "quantity": 3, "shelfId": 1,
+	}, true)
+	var item Item
+	decodeJSON(t, resp, &item)
+	shelf1RowID := item.Shelves[0].ID
+
+	resp = doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 2", "listId": 1,
+	}, true)
+	var s2 Shelf
+	decodeJSON(t, resp, &s2)
+	// Move the remembered shelf to 2 first, so the assert below is
+	// discriminating (1 after a count edit != the previous 2).
+	doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-COUNT", "mode": "increment", "quantity": 1, "shelfId": s2.ID,
+	}, true)
+
+	resp = doJSON(t, ts, "PATCH", fmt.Sprintf("/api/item-shelf/%d", shelf1RowID), map[string]interface{}{
+		"count": 4,
+	}, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on set-count, got %d", resp.StatusCode)
+	}
+
+	resp = doJSON(t, ts, "GET", "/api/item/LSS-COUNT", nil, true)
+	var lookup map[string]interface{}
+	decodeJSON(t, resp, &lookup)
+	it := lookup["item"].(map[string]interface{})
+	if got, ok := it["lastShelfId"].(float64); !ok || uint(got) != 1 {
+		t.Fatalf("expected lastShelfId 1 after set-count on shelf 1 row, got %v", it["lastShelfId"])
+	}
+}

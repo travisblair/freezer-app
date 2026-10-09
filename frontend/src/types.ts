@@ -5,6 +5,10 @@ export interface Item {
   name: string;
   barcodes?: ItemBarcode[];
   shelves?: ItemShelf[];
+  /** Shelf the item was last seen on (scan/restock/move/set-count).
+   *  Present only when known; used to land out-of-stock restock scans
+   *  back on the item's home shelf. */
+  lastShelfId?: number;
 }
 
 export interface ItemBarcode {

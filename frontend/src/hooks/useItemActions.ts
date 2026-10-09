@@ -55,8 +55,9 @@ export function useItemActions(): ItemActionsControls {
         // Restore the first shelf's count to 1
         await api.setShelfCount(item.shelves[0].id, 1);
       } else if (item.barcodes && item.barcodes.length > 0) {
-        // Fallback: scan to restore
-        await api.scan(item.barcodes[0].barcode, "increment", 1, 1);
+        // Fallback: scan to restore — land on the item's remembered shelf
+        // (where it lived before going out of stock), or shelf 1.
+        await api.scan(item.barcodes[0].barcode, "increment", 1, item.lastShelfId ?? 1);
       }
       bumpItemsVersion();
     } catch (err) {

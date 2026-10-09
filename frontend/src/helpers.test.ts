@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { totalCount, getFirstShelfId, createPerKeyDebouncer } from "./helpers";
+import { totalCount, getFirstShelfId, resolveScanShelf, createPerKeyDebouncer } from "./helpers";
 import type { Item } from "./types";
 
 describe("totalCount", () => {
@@ -59,6 +59,35 @@ describe("getFirstShelfId", () => {
         { shelfId: 2, id: 2, itemId: 1, count: 1 },
       ],
     })).toBe(5);
+  });
+});
+
+describe("resolveScanShelf", () => {
+  it("uses the first shelf when the item is in stock", () => {
+    const item: Item = {
+      id: 1,
+      name: "Eggs",
+      shelves: [
+        { id: 1, itemId: 1, shelfId: 3, count: 2 },
+        { id: 2, itemId: 1, shelfId: 5, count: 1 },
+      ],
+    };
+    expect(resolveScanShelf(item)).toBe(3);
+  });
+
+  it("uses the remembered shelf when the item is out of stock", () => {
+    const item: Item = { id: 2, name: "Bacon", lastShelfId: 2 };
+    expect(resolveScanShelf(item)).toBe(2);
+  });
+
+  it("falls back to shelf 1 when out of stock with no memory", () => {
+    const item: Item = { id: 3, name: "Bread" };
+    expect(resolveScanShelf(item)).toBe(1);
+  });
+
+  it("falls back to shelf 1 when the remembered shelf is falsy", () => {
+    const item: Item = { id: 4, name: "Butter", lastShelfId: 0 };
+    expect(resolveScanShelf(item)).toBe(1);
   });
 });
 

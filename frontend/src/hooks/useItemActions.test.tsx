@@ -3,6 +3,8 @@ import { render } from "@solidjs/testing-library";
 import { useItemActions } from "./useItemActions";
 import type { ItemActionsControls } from "./useItemActions";
 import { selectAll, selectedIds } from "../store";
+import { api } from "../api";
+import type { Item } from "../types";
 
 vi.mock("../api", () => ({
   api: {
@@ -33,5 +35,40 @@ describe("useItemActions", () => {
     await hook!.confirmDeleteAction();
 
     expect(selectedIds()).toEqual([5]);
+  });
+});
+
+describe("useItemActions restore", () => {
+  it("scans an out-of-stock item back to its remembered shelf", async () => {
+    let hook: ItemActionsControls | null = null;
+    render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+    await vi.waitFor(() => expect(hook).not.toBeNull());
+
+    const item: Item = {
+      id: 9,
+      name: "Bacon",
+      barcodes: [{ barcode: "BACON-1" }],
+      shelves: [],
+      lastShelfId: 2,
+    };
+    await hook!.handleRestore(item);
+
+    expect(api.scan).toHaveBeenCalledWith("BACON-1", "increment", 1, 2);
+  });
+
+  it("scans to shelf 1 when the item has no remembered shelf", async () => {
+    let hook: ItemActionsControls | null = null;
+    render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+    await vi.waitFor(() => expect(hook).not.toBeNull());
+
+    const item: Item = {
+      id: 10,
+      name: "Bread",
+      barcodes: [{ barcode: "BREAD-1" }],
+      shelves: [],
+    };
+    await hook!.handleRestore(item);
+
+    expect(api.scan).toHaveBeenCalledWith("BREAD-1", "increment", 1, 1);
   });
 });

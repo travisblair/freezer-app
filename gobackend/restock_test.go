@@ -346,3 +346,37 @@ func TestRestockCreatesRowOnExplicitShelf(t *testing.T) {
 		t.Fatalf("expected shelf 1=3 and shelf %d=4, got %+v", shelf.ID, updated.Shelves)
 	}
 }
+
+func TestRestockSetsLastShelfID(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	// Create an item, then drive it out of stock (zero rows).
+	resp := doJSON(t, ts, "POST", "/api/item/create", map[string]interface{}{
+		"name": "Restock LSS", "barcode": "LSS-RESTOCK", "quantity": 1, "shelfId": 1,
+	}, true)
+	var item Item
+	decodeJSON(t, resp, &item)
+	doJSON(t, ts, "POST", "/api/item/scan", map[string]interface{}{
+		"barcode": "LSS-RESTOCK", "mode": "decrement", "quantity": 1, "shelfId": 1,
+	}, true)
+
+	// Shelf 3
+	resp = doJSON(t, ts, "POST", "/api/shelves", map[string]interface{}{
+		"name": "Shelf 3", "listId": 1,
+	}, true)
+	var s3 Shelf
+	decodeJSON(t, resp, &s3)
+
+	resp = doJSON(t, ts, "POST", "/api/item/restock", map[string]interface{}{
+		"itemId": item.ID, "quantity": 2, "shelfId": s3.ID,
+	}, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on restock, got %d", resp.StatusCode)
+	}
+	var restocked Item
+	decodeJSON(t, resp, &restocked)
+	if restocked.LastShelfID == nil || *restocked.LastShelfID != s3.ID {
+		t.Fatalf("expected lastShelfId %d after restock, got %v", s3.ID, restocked.LastShelfID)
+	}
+}

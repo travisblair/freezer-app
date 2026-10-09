@@ -14,6 +14,18 @@ export function getFirstShelfId(item: { shelves?: Partial<import("./types").Item
   return 1;
 }
 
+/** Which shelf a scan of this barcode should land on.
+ *  In stock: first shelf (existing behavior). Out of stock: the shelf the
+ *  item was last seen on, falling back to 1. Never inherits a UI pick —
+ *  callers re-arm their shelf selection before each scan. */
+export function resolveScanShelf(item: Item): number {
+  if (item.shelves && item.shelves.length > 0) {
+    return getFirstShelfId(item);
+  }
+  // || not ??: a 0/garbage pointer must also fall back (shelf ids are ≥1).
+  return item.lastShelfId || 1;
+}
+
 export interface PerKeyDebouncer<K, A extends unknown[]> {
   /** Schedule fn(key, ...args); replaces any pending call for the SAME key. */
   schedule: (key: K, ...args: A) => void;

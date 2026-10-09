@@ -2,7 +2,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { useCamera } from "./useCamera";
 import { api } from "../api";
 import { bumpItemsVersion } from "../store";
-import { getFirstShelfId } from "../helpers";
+import { resolveScanShelf } from "../helpers";
 import type { Item, DuplicateOfferData, Shelf } from "../types";
 import {
   SCANNER_DUPLICATE_COOLDOWN_MS,
@@ -115,18 +115,17 @@ export function useScanner(): ScannerControls {
 
     if (isProcessing()) return;
     startProcessing();
+    // Re-arm the shelf pick for THIS scan: a shelf chosen for a previous
+    // create/link/duplicate flow must never leak into a later scan. Known
+    // barcodes resolve their shelf from the item itself (resolveScanShelf);
+    // only the unknown-barcode prompt dropdown uses selectedShelfId.
+    setSelectedShelfId(1);
 
     try {
       const data = await api.getItem(decodedText);
       if (data.found) {
         const item = data.item as Item;
-        // Default to item's first shelf, but use user-selected shelf if set
-        const sId = selectedShelfId() !== 1 || getFirstShelfId(item) === 1
-          ? selectedShelfId()
-          : getFirstShelfId(item);
-        // Update dropdown to reflect which shelf was actually used
-        setSelectedShelfId(sId);
-        await api.scan(decodedText, mode(), quantity(), sId);
+        await api.scan(decodedText, mode(), quantity(), resolveScanShelf(item));
         bumpItemsVersion();
         setFeedback({ type: "success" });
         clearFeedbackLater();

@@ -37,6 +37,20 @@ func handleLookupBarcode(db *gorm.DB) http.HandlerFunc {
 			}
 			return
 		}
+		if item.LastShelfID != nil {
+			// Validate the remembered shelf still exists; a deleted shelf
+			// must not be offered to the scanner as a target.
+			var s Shelf
+			if err := db.First(&s, *item.LastShelfID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					item.LastShelfID = nil
+				} else {
+					GetLogger().Error("last-shelf validation failed for item %d: %v", item.ID, err)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+					return
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"found": true,
 			"item":  item,
@@ -215,7 +229,12 @@ func handleScan(db *gorm.DB) http.HandlerFunc {
 					return fmt.Errorf("%w: requested %d, available %d", ErrInsufficientCount, body.Quantity, itemShelf.Count)
 				}
 			}
-			return applyCountDelta(tx, itemShelf.ID, delta)
+			if err := applyCountDelta(tx, itemShelf.ID, delta); err != nil {
+				return err
+			}
+			// Remember where this item lives: when it later goes out of
+			// stock (zero rows), a restock scan lands it back on this shelf.
+			return tx.Model(&Item{}).Where("id = ?", item.ID).Update("last_shelf_id", targetShelfID).Error
 		}); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				errorJSON(w, http.StatusBadRequest, "shelf does not exist")
@@ -305,7 +324,11 @@ func handleRestock(db *gorm.DB) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			return applyCountDelta(tx, row.ID, body.Quantity)
+			if err := applyCountDelta(tx, row.ID, body.Quantity); err != nil {
+				return err
+			}
+			// Remember the restocked shelf for future out-of-stock scans.
+			return tx.Model(&Item{}).Where("id = ?", item.ID).Update("last_shelf_id", body.ShelfID).Error
 		})
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -404,7 +427,7 @@ func handleCreate(db *gorm.DB) http.HandlerFunc {
 		// DELETE /api/shelf/{id} between check and write used to create
 		// items on a shelf that no longer existed.
 		var shelf Shelf
-		item := Item{Name: name}
+		item := Item{Name: name, LastShelfID: &shelfID}
 
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.First(&shelf, shelfID).Error; err != nil {

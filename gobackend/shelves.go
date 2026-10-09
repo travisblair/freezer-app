@@ -244,6 +244,12 @@ func handleSetShelfCount(db *gorm.DB) http.HandlerFunc {
 			if err := tx.Model(&is).Update("count", *body.Count).Error; err != nil {
 				return err
 			}
+			// Remember this shelf for out-of-stock restocks — set before the
+			// count==0 branch below, which may DELETE the row; the memory
+			// must survive it.
+			if err := tx.Model(&Item{}).Where("id = ?", is.ItemID).Update("last_shelf_id", is.ShelfID).Error; err != nil {
+				return err
+			}
 			if *body.Count == 0 {
 				// Re-read count to avoid race: if another request incremented
 				// it concurrently, the row won't be zero and we skip delete.
@@ -358,9 +364,15 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 			// Increment or create target
 			var target ItemShelf
 			if err := tx.Where("item_id = ? AND shelf_id = ?", body.ItemID, body.TargetShelfID).First(&target).Error; err == nil {
-				return tx.Model(&target).Update("count", gorm.Expr("count + ?", qty)).Error
+				if err := tx.Model(&target).Update("count", gorm.Expr("count + ?", qty)).Error; err != nil {
+					return err
+				}
+			} else if err := tx.Create(&ItemShelf{ItemID: body.ItemID, ShelfID: body.TargetShelfID, Count: qty}).Error; err != nil {
+				return err
 			}
-			return tx.Create(&ItemShelf{ItemID: body.ItemID, ShelfID: body.TargetShelfID, Count: qty}).Error
+			// The target is where the item now lives — remember it so an
+			// out-of-stock restock scan lands here.
+			return tx.Model(&Item{}).Where("id = ?", body.ItemID).Update("last_shelf_id", body.TargetShelfID).Error
 		})
 
 		if err != nil {
