@@ -3,7 +3,7 @@ import type { Item, Shelf } from "../types";
 import { totalCount, createPerKeyDebouncer } from "../helpers";
 import { api } from "../api";
 import {
-  items, searchQuery, showOutOfStock, setShowOutOfStock,
+  items, setItems, searchQuery, showOutOfStock, setShowOutOfStock,
   selectedIds, selectedSet, toggleSelect, selectAll, clearSelection,
   currentListId, setCurrentListId, setLists, flashStatus,
 } from "../store";
@@ -127,15 +127,31 @@ export default function ItemTable() {
   // Per-shelf debounce: rapid edits on DIFFERENT rows each fire; only
   // same-row edits coalesce. The old single shared timer silently dropped
   // every pending edit except the last one (counts reverting after reload).
-  const countDebouncer = createPerKeyDebouncer((shelfId: number, value: number) => {
-    api.setShelfCount(shelfId, value)
-      .then(loadItems)
-      .catch(() => flashStatus("Failed to update count"));
+  // `rowId` is the ItemShelf row id (data-shelf-id), not the shelf id.
+  const countDebouncer = createPerKeyDebouncer((rowId: number, value: number) => {
+    api.setShelfCount(rowId, value)
+      .then(() => loadItems())
+      .catch(() => {
+        flashStatus("Failed to update count");
+        // Reconcile the optimistic patch with the server — the row may no
+        // longer exist (e.g. a 1→0 delete followed by a + inside the
+        // debounce window), so a silent reload restores the truth.
+        loadItems();
+      });
   }, 400);
   onCleanup(() => countDebouncer.cancelAll());
 
-  function updateCount(shelfId: number, value: number) {
-    countDebouncer.schedule(shelfId, value);
+  function updateCount(rowId: number, value: number) {
+    // Optimistic patch: update the store immediately so the count cell and
+    // totals never lag the input while the PATCH is debounced in flight.
+    // A zero value is kept in place — the silent reload reconciles with
+    // the server, which deletes zero-count rows.
+    setItems(prev => prev.map(item =>
+      item.shelves?.some(s => s.id === rowId)
+        ? { ...item, shelves: item.shelves.map(s => s.id === rowId ? { ...s, count: value } : s) }
+        : item
+    ));
+    countDebouncer.schedule(rowId, value);
   }
 
   return (

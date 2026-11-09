@@ -193,3 +193,57 @@ test.describe("Item Table — Bulk Actions", () => {
     await expect(page.getByRole("button", { name: "Delete Selected" })).not.toBeVisible();
   });
 });
+
+test.describe("Item Table — Count Updates", () => {
+  test("count update never shows the loading banner and sends one PATCH", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+
+    let patches = 0;
+    let itemGets = 0;
+    page.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() === "PATCH" && /^\/api\/item-shelf\/\d+$/.test(path)) patches++;
+      if (req.method() === "GET" && path === "/api/items") itemGets++;
+    });
+
+    await authenticate(page);
+
+    const row = itemRow(page, "Chicken Breast");
+    const countInput = row.locator(".count-input");
+    await expect(countInput).toHaveValue("3");
+    expect(patches).toBe(0);
+    const getsAfterMount = itemGets;
+
+    // Install the probe BEFORE the click so it covers the whole debounce +
+    // PATCH + reconcile window. The old code flipped loading on for every
+    // count edit, which unmounted this text into the DOM mid-interaction.
+    await page.evaluate(() => {
+      window.__loadingSeen = false;
+      const check = () => {
+        if (document.body.textContent.includes("Loading...")) window.__loadingSeen = true;
+      };
+      check();
+      new MutationObserver(check).observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
+
+    await row.locator(".count-plus").click();
+
+    // Optimistic update: the count moves immediately, long before the
+    // 400ms-debounced PATCH.
+    await expect(countInput).toHaveValue("4");
+
+    // Exactly one anchored PATCH to the ItemShelf row.
+    await expect.poll(() => patches, { timeout: 5000 }).toBe(1);
+
+    // Wait for the silent reconcile reload (mount GET + one reconcile GET),
+    // then confirm the input settled on the server-confirmed count.
+    await expect.poll(() => itemGets, { timeout: 5000 }).toBe(getsAfterMount + 1);
+    await expect(countInput).toHaveValue("4");
+    expect(patches).toBe(1);
+    expect(await page.evaluate(() => window.__loadingSeen)).toBe(false);
+  });
+});
