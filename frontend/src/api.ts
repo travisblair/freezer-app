@@ -183,6 +183,15 @@ export const api = {
     return request<DeleteResult>(`/shelf/${id}`, { method: "DELETE" });
   },
 
+  /** Persist a new shelf order. `shelfIds` must be an exact permutation of
+   *  the list's shelves or the backend rejects it with 400. */
+  reorderShelves(listId: number, shelfIds: number[]): Promise<Shelf[]> {
+    return request<Shelf[]>("/shelves/reorder", {
+      method: "POST",
+      body: JSON.stringify({ listId, shelfIds }),
+    });
+  },
+
   setShelfCount(shelfId: number, count: number): Promise<{ id: number; count: number }> {
     return request<{ id: number; count: number }>(`/item-shelf/${shelfId}`, {
       method: "PATCH",

@@ -20,6 +20,7 @@ export interface ItemSearchControls {
   handleSearchInput: (e: InputEvent) => void;
   clearSearch: () => void;
   loadItems: (opts?: { silent?: boolean }) => Promise<void>;
+  reorderShelf: (fromIndex: number, toIndex: number) => void;
 }
 
 export function useItemSearch(): ItemSearchControls {
@@ -46,6 +47,29 @@ export function useItemSearch(): ItemSearchControls {
     } catch (err) {
       if (import.meta.env.DEV) console.error("Failed to load shelves", err);
     }
+  }
+
+  // Drag-and-drop shelf ordering. The local signal is the display order
+  // (GET /api/shelves returns position ASC), so move the shelf there
+  // first for instant feedback, then persist the new id order. A failed
+  // POST keeps no extra rollback bookkeeping: reload from the server,
+  // which is the source of truth for the order.
+  function reorderShelf(fromIndex: number, toIndex: number) {
+    const list = shelves();
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 || toIndex < 0 ||
+      fromIndex >= list.length || toIndex >= list.length
+    ) return;
+    const next = [...list];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    setShelves(next);
+    api.reorderShelves(currentListId(), next.map((s) => s.id)).catch((err) => {
+      if (import.meta.env.DEV) console.error("Failed to reorder shelves", err);
+      flashStatus("Failed to reorder shelves");
+      loadShelves();
+    });
   }
 
   async function loadAllShelves() {
@@ -138,5 +162,5 @@ export function useItemSearch(): ItemSearchControls {
     if (debounceTimer) clearTimeout(debounceTimer);
   });
 
-  return { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems };
+  return { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, reorderShelf };
 }

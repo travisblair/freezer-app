@@ -27,6 +27,10 @@ export interface Shelf {
   id: number;
   name: string;
   listId: number;
+  /** Sort position within the list (ascending). Optional because test
+   *  fixtures build shelves without it; the UI relies on the array order
+   *  returned by GET /api/shelves, not this field. */
+  position?: number;
 }
 
 export interface List {
