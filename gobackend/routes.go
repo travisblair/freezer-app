@@ -355,6 +355,7 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 	mux.Handle("POST /api/shelves", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleCreateShelf(db))))))
 	mux.Handle("PATCH /api/shelf/{id}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleUpdateShelf(db))))))
 	mux.Handle("DELETE /api/shelf/{id}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleDeleteShelf(db))))))
+	mux.Handle("POST /api/shelves/reorder", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleReorderShelves(db))))))
 
 	// List endpoints
 	mux.Handle("GET /api/lists", requireAuth(db, http.HandlerFunc(handleListLists(db))))
