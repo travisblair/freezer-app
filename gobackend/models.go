@@ -31,13 +31,16 @@ type ItemBarcode struct {
 
 // Shelf represents a physical shelf/drawer in the freezer.
 // Scoped to a list (Freezer, Pantry, etc.) — each list has its own shelves.
-// Ordered by creation time (ID ascending).
+// Ordered by Position (ID breaks ties) within a list. Position is the
+// user's arrangement; 0 is only a pre-backfill sentinel and never a
+// legitimate runtime value.
 type Shelf struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	ListID    uint      `gorm:"not null;index" json:"listId"`
 	Name      string    `gorm:"not null" json:"name"`
+	Position  int       `gorm:"not null;default:0" json:"position"`
 }
 
 // ItemShelf links an item to a shelf with a per-shelf count.

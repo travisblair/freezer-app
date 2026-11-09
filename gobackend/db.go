@@ -152,6 +152,18 @@ func OpenDB() *gorm.DB {
 		GetLogger().Fatal("default shelf lookup failed: %v", seedErr)
 	}
 
+	// ── Backfill shelf positions ─────────────────────────────────────────
+	// Shelves predating the position column (and the just-seeded Shelf 1)
+	// sit at 0, which would make their order arbitrary. Position = id
+	// preserves the historical "created first, shown first" order. This is
+	// a no-op on later boots: handleCreateShelf assigns MAX+1 and
+	// handleReorderShelves assigns 1..N, so 0 only ever means "never
+	// ordered". Retried on the next boot if the write fails (the legacy
+	// count migration follows the same fail-soft pattern).
+	if err := db.Exec("UPDATE shelves SET position = id WHERE position = 0").Error; err != nil {
+		GetLogger().Error("shelf position backfill failed: %v", err)
+	}
+
 	// One-time: move existing item counts from the legacy `items.count`
 	// column into ItemShelf rows. GORM AutoMigrate adds columns but never
 	// drops them, so `count` persists. After migrating, the legacy counts

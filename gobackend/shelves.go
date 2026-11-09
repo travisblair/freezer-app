@@ -15,7 +15,7 @@ import (
 func handleListShelves(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		listIDStr := r.URL.Query().Get("listId")
-		tx := db.Order("id ASC")
+		var tx *gorm.DB
 		if listIDStr != "" {
 			parsed, err := strconv.ParseUint(listIDStr, 10, 64)
 			if err != nil {
@@ -24,7 +24,13 @@ func handleListShelves(db *gorm.DB) http.HandlerFunc {
 				errorJSON(w, http.StatusBadRequest, "invalid listId")
 				return
 			}
-			tx = tx.Where("list_id = ?", parsed)
+			// Position is the user's arrangement; id breaks ties for rows
+			// that have not been ordered yet (position 0).
+			tx = db.Where("list_id = ?", parsed).Order("position ASC, id ASC")
+		} else {
+			// With no list filter, list_id must lead the sort — otherwise
+			// shelves from different lists interleave by position.
+			tx = db.Order("list_id ASC, position ASC, id ASC")
 		}
 		var shelves []Shelf
 		if err := tx.Find(&shelves).Error; err != nil {
@@ -64,6 +70,14 @@ func handleCreateShelf(db *gorm.DB) http.HandlerFunc {
 			if err := tx.First(&list, listID).Error; err != nil {
 				return err
 			}
+			// Append: new shelves go to the end of the list's current
+			// order. Computed inside the transaction so two concurrent
+			// creates can't share a position.
+			var maxPos int
+			if err := tx.Raw("SELECT COALESCE(MAX(position), 0) FROM shelves WHERE list_id = ?", listID).Scan(&maxPos).Error; err != nil {
+				return err
+			}
+			shelf.Position = maxPos + 1
 			return tx.Create(&shelf).Error
 		})
 		if err != nil {
@@ -156,9 +170,10 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 		}
 
 		// Find the default shelf for this shelf's list for merge target.
-		// This is the first shelf (lowest ID) in the same list.
+		// This is the first shelf the user sees (lowest position) in the
+		// same list.
 		var defaultShelf Shelf
-		if err := db.Where("list_id = ?", shelf.ListID).Order("id ASC").First(&defaultShelf).Error; err != nil {
+		if err := db.Where("list_id = ?", shelf.ListID).Order("position ASC, id ASC").First(&defaultShelf).Error; err != nil {
 			// Shouldn't happen — every list has at least one shelf.
 			errorJSON(w, http.StatusInternalServerError, "no default shelf found for this list")
 			return
@@ -206,6 +221,98 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 		}
 		logAudit(db, r, "shelf_delete", "shelf", shelf.ID, shelf.Name, "")
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}
+}
+
+// ── Reorder shelves ─────────────────────────────────────────────────────
+
+// handleReorderShelves applies a complete shelf order for one list. The
+// client sends every shelf in the list in the order the user wants to see
+// them. Deliberately NOT audited (neither ShelfAudit nor logAudit): the
+// arrangement is cosmetic and belongs to the user, so recording it would
+// only flood the notification feed.
+func handleReorderShelves(db *gorm.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ListID   uint   `json:"listId"`
+			ShelfIDs []uint `json:"shelfIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			errorJSON(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+
+		// Every rejection shares one message: the client only has to know
+		// its view of the list was stale, then re-fetch and retry.
+		invalid := func() {
+			errorJSON(w, http.StatusBadRequest, "invalid shelf order")
+		}
+		if body.ListID == 0 || len(body.ShelfIDs) == 0 {
+			invalid()
+			return
+		}
+
+		var list List
+		if err := db.First(&list, body.ListID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				invalid()
+			} else {
+				GetLogger().Error("reorderShelves list lookup failed for %d: %v", body.ListID, err)
+				errorJSON(w, http.StatusInternalServerError, "internal server error")
+			}
+			return
+		}
+
+		var listShelfIDs []uint
+		if err := db.Model(&Shelf{}).Where("list_id = ?", body.ListID).Pluck("id", &listShelfIDs).Error; err != nil {
+			GetLogger().Error("reorderShelves shelf lookup failed for list %d: %v", body.ListID, err)
+			errorJSON(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		// The payload must be a permutation of the list's shelves. A stale
+		// client (or a shelf created in another tab) would otherwise leave
+		// rows at colliding positions.
+		if len(listShelfIDs) != len(body.ShelfIDs) {
+			invalid()
+			return
+		}
+		belongs := make(map[uint]bool, len(listShelfIDs))
+		for _, id := range listShelfIDs {
+			belongs[id] = true
+		}
+		seen := make(map[uint]bool, len(body.ShelfIDs))
+		for _, id := range body.ShelfIDs {
+			if !belongs[id] || seen[id] {
+				invalid()
+				return
+			}
+			seen[id] = true
+		}
+
+		// One transaction: all-or-nothing, so a failure halfway can never
+		// leave two shelves sharing a position. Positions are 1-based:
+		// 0 is the boot-backfill sentinel ("never ordered"), and assigning
+		// it here would let the next boot overwrite the first shelf.
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			for i, id := range body.ShelfIDs {
+				if err := tx.Model(&Shelf{}).Where("id = ?", id).Update("position", i+1).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			GetLogger().Error("reorderShelves transaction failed for list %d: %v", body.ListID, err)
+			errorJSON(w, http.StatusInternalServerError, "failed to reorder shelves")
+			return
+		}
+
+		var shelves []Shelf
+		if err := db.Where("list_id = ?", body.ListID).Order("position ASC, id ASC").Find(&shelves).Error; err != nil {
+			GetLogger().Error("reorderShelves re-fetch failed for list %d: %v", body.ListID, err)
+			errorJSON(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		writeJSON(w, http.StatusOK, shelves)
 	}
 }
 
