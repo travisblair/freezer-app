@@ -1,9 +1,8 @@
 import { createSignal, onCleanup } from "solid-js";
 import { useCamera } from "./useCamera";
 import { api } from "../api";
-import { bumpItemsVersion } from "../store";
-import { resolveScanShelf } from "../helpers";
-import type { Item, DuplicateOfferData, Shelf } from "../types";
+import { bumpItemsVersion, flashStatus } from "../store";
+import type { Item, DuplicateOfferData, Shelf, ApiError } from "../types";
 import {
   SCANNER_DUPLICATE_COOLDOWN_MS,
   SCANNER_PROCESSING_TIMEOUT_MS,
@@ -18,6 +17,12 @@ interface Feedback {
 interface ScanPrompt {
   barcode: string;
   mode?: "create" | "decrement-block";
+}
+
+/** Known barcode waiting for the user to pick shelf + qty in ScanShelfModal. */
+export interface ScanShelfPrompt {
+  barcode: string;
+  item: Item;
 }
 
 export interface ScannerControls {
@@ -40,6 +45,8 @@ export interface ScannerControls {
   selectedShelfId: () => number;
   setSelectedShelfId: (v: number) => void;
   shelves: () => Shelf[];
+  scanPrompt: () => ScanShelfPrompt | null;
+  setScanPrompt: (v: ScanShelfPrompt | null) => void;
   // Actions
   toggleExpanded: () => Promise<void>;
   startCamera: () => Promise<void>;
@@ -52,6 +59,7 @@ export interface ScannerControls {
   handleConfirmLink: (itemId: number) => Promise<void>;
   handleCancelLink: () => void;
   handleCancelPrompt: () => void;
+  handleConfirmScanShelf: (shelfId: number, qty: number) => Promise<void>;
 }
 
 /** Shared mutable state for duplicate scan prevention across component instances. */
@@ -79,6 +87,7 @@ export function useScanner(): ScannerControls {
   const [linkBarcode, setLinkBarcode] = createSignal<string | null>(null);
   const [selectedShelfId, setSelectedShelfId] = createSignal(1);
   const [shelves, setShelves] = createSignal<Shelf[]>([]);
+  const [scanPrompt, setScanPrompt] = createSignal<ScanShelfPrompt | null>(null);
 
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let processingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -125,13 +134,11 @@ export function useScanner(): ScannerControls {
       const data = await api.getItem(decodedText);
       if (data.found) {
         const item = data.item as Item;
-        await api.scan(decodedText, mode(), quantity(), resolveScanShelf(item));
-        bumpItemsVersion();
-        setFeedback({ type: "success" });
-        clearFeedbackLater();
-        setQuantity(1);
-        await collapseScanner();
+        // Known barcode: never auto-dump. Stop the camera and let the user
+        // pick shelf + qty in ScanShelfModal (handleConfirmScanShelf).
         doneProcessing();
+        await cam.stopCamera();
+        setScanPrompt({ barcode: decodedText, item });
       } else if (mode() === "decrement") {
         // Decrement mode + unknown barcode: show specialized prompt
         doneProcessing();
@@ -247,6 +254,31 @@ export function useScanner(): ScannerControls {
     doneProcessing();
   }
 
+  /**
+   * Confirm the known-barcode shelf picker: scan onto the chosen shelf/qty.
+   * On failure (e.g. 409 over-decrement) the modal STAYS OPEN so the user can
+   * retry with a different shelf or quantity, and the server message is
+   * surfaced via flashStatus.
+   */
+  async function handleConfirmScanShelf(shelfId: number, qty: number) {
+    const p = scanPrompt();
+    if (!p) return;
+    try {
+      await api.scan(p.barcode, mode(), qty, shelfId);
+    } catch (err: unknown) {
+      const apiErr = err as ApiError;
+      flashStatus(apiErr.error || "Failed");
+      return;
+    }
+    setScanPrompt(null);
+    bumpItemsVersion();
+    setFeedback({ type: "success" });
+    clearFeedbackLater();
+    setQuantity(1);
+    await collapseScanner();
+    doneProcessing();
+  }
+
   async function toggleExpanded() {
     if (expanded()) {
       await cam.stopCamera();
@@ -289,11 +321,12 @@ export function useScanner(): ScannerControls {
     expanded, scanning: cam.scanning, starting: cam.starting, mode, setMode, quantity, setQuantity,
     feedback, prompt, cameraError: cam.cameraError, duplicateOffer, setDuplicateOffer,
     isProcessing, setFeedback, linkBarcode,
-    selectedShelfId, setSelectedShelfId, shelves,
+    selectedShelfId, setSelectedShelfId, shelves, scanPrompt, setScanPrompt,
     // Actions
     toggleExpanded, startCamera: cam.startCamera, stopCamera: cam.stopCamera,
     showCreateForm, handleSwitchToAddAndCreate,
     handleDuplicateResolve, handleCreateNew,
     handleOpenLinkModal, handleConfirmLink, handleCancelLink, handleCancelPrompt,
+    handleConfirmScanShelf,
   };
 }

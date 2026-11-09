@@ -1,10 +1,12 @@
 import { useScanner } from "../hooks/useScanner";
+import { resolveScanShelf } from "../helpers";
 import { MAX_QUANTITY } from "../constants";
 import ScanPromptForm from "./ScanPromptForm";
 import DuplicateOffer from "./DuplicateOffer";
 import LinkBarcode from "./LinkBarcode";
 import UnknownBarcodePrompt from "./UnknownBarcodePrompt";
 import DecrementBlockedPrompt from "./DecrementBlockedPrompt";
+import ScanShelfModal from "./ScanShelfModal";
 
 export default function Scanner() {
   const sc = useScanner();
@@ -142,6 +144,19 @@ export default function Scanner() {
               barcode={sc.linkBarcode()!}
               onConfirm={sc.handleConfirmLink}
               onCancel={sc.handleCancelLink}
+            />
+          )}
+
+          {/* Known barcode: confirm shelf + qty before the scan is sent */}
+          {sc.scanPrompt() && (
+            <ScanShelfModal
+              item={sc.scanPrompt()!.item}
+              shelves={sc.shelves()}
+              defaultShelfId={resolveScanShelf(sc.scanPrompt()!.item, sc.shelves())}
+              defaultQty={sc.quantity()}
+              mode={sc.mode()}
+              onConfirm={sc.handleConfirmScanShelf}
+              onCancel={() => sc.setScanPrompt(null)}
             />
           )}
         </div>

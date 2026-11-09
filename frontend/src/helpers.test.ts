@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { totalCount, getFirstShelfId, resolveScanShelf, createPerKeyDebouncer } from "./helpers";
-import type { Item } from "./types";
+import type { Item, Shelf } from "./types";
 
 describe("totalCount", () => {
   it("returns 0 when shelves is undefined", () => {
@@ -88,6 +88,75 @@ describe("resolveScanShelf", () => {
   it("falls back to shelf 1 when the remembered shelf is falsy", () => {
     const item: Item = { id: 4, name: "Butter", lastShelfId: 0 };
     expect(resolveScanShelf(item)).toBe(1);
+  });
+
+  it("picks the item shelf that appears earliest in the provided shelf order", () => {
+    const order: Shelf[] = [
+      { id: 3, name: "Top", listId: 1 },
+      { id: 7, name: "Middle", listId: 1 },
+      { id: 5, name: "Bottom", listId: 1 },
+    ];
+    // Item rows are NOT in display order: 5 (index 2) before 3 (index 0).
+    const item: Item = {
+      id: 5,
+      name: "Eggs",
+      shelves: [
+        { id: 1, itemId: 5, shelfId: 5, count: 1 },
+        { id: 2, itemId: 5, shelfId: 3, count: 2 },
+      ],
+    };
+    expect(resolveScanShelf(item, order)).toBe(3);
+  });
+
+  it("ignores item shelves that are absent from the order", () => {
+    const order: Shelf[] = [
+      { id: 3, name: "Top", listId: 1 },
+      { id: 8, name: "Door", listId: 1 },
+    ];
+    const item: Item = {
+      id: 6,
+      name: "Bacon",
+      shelves: [
+        { id: 1, itemId: 6, shelfId: 99, count: 1 }, // deleted shelf
+        { id: 2, itemId: 6, shelfId: 8, count: 4 },
+      ],
+    };
+    expect(resolveScanShelf(item, order)).toBe(8);
+  });
+
+  it("first occurrence wins for duplicate ids in the shelf order", () => {
+    const order: Shelf[] = [
+      { id: 4, name: "Top", listId: 1 },
+      { id: 4, name: "Top duplicate", listId: 1 },
+      { id: 2, name: "Bottom", listId: 1 },
+    ];
+    const item: Item = {
+      id: 7,
+      name: "Bread",
+      shelves: [
+        { id: 1, itemId: 7, shelfId: 2, count: 1 },
+        { id: 2, itemId: 7, shelfId: 4, count: 1 },
+      ],
+    };
+    expect(resolveScanShelf(item, order)).toBe(4);
+  });
+
+  it("keeps the legacy fallback when the shelf order is empty", () => {
+    const item: Item = {
+      id: 8,
+      name: "Milk",
+      shelves: [
+        { id: 1, itemId: 8, shelfId: 6, count: 1 },
+        { id: 2, itemId: 8, shelfId: 2, count: 1 },
+      ],
+    };
+    expect(resolveScanShelf(item, [])).toBe(6);
+  });
+
+  it("keeps the remembered shelf when out of stock even with a shelf order", () => {
+    const order: Shelf[] = [{ id: 3, name: "Top", listId: 1 }];
+    const item: Item = { id: 9, name: "Peas", lastShelfId: 3 };
+    expect(resolveScanShelf(item, order)).toBe(3);
   });
 });
 
