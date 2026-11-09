@@ -129,6 +129,23 @@ export default function ItemTable() {
 
   const vs = () => selShelf() === null ? shelves() : shelves().filter(s => s.id === selShelf());
 
+  // Sortables are created ONCE per shelf id, not per render: createSortable
+  // registers onMount/onCleanup with the current owner (Solid's onMount is
+  // an immediately-firing effect), so calling it inside the render map on
+  // every re-render would pile new registrations onto ItemTable on each
+  // count edit. The cache keeps one stable instance per shelf for the
+  // component's lifetime; a shelf added later is lazily created on the
+  // render where it first appears (its onMount fires immediately).
+  const sortables = new Map<number, ReturnType<typeof createSortable>>();
+  function sortableFor(id: number) {
+    let s = sortables.get(id);
+    if (!s) {
+      s = createSortable(id);
+      sortables.set(id, s);
+    }
+    return s;
+  }
+
   // Shelf drag end: solid-dnd reports the dragged and dropped item ids.
   // The array order IS the display order, so map both ids back to indexes.
   function handleShelfDragEnd({ draggable, droppable }: DndDragEvent) {
@@ -226,7 +243,7 @@ export default function ItemTable() {
           <DragDropSensors>
             <SortableProvider ids={vs().map((s) => s.id)}>
               {vs().map((shelf: Shelf) => {
-                const sortable = createSortable(shelf.id);
+                const sortable = sortableFor(shelf.id);
                 const si = getItems(shelf.id, smap());
                 const isCollapsed = collapsed().has(shelf.id);
                 const visible = si.filter(x => showOutOfStock() || x.count > 0);
