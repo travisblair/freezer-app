@@ -38,7 +38,7 @@ test.describe("Auth Flow (Email + Password)", () => {
 
     // Should now show the main app
     await expect(page.getByText("Sign in to continue.")).not.toBeVisible();
-    await expect(page.getByText("Manual Add")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Manually add" })).toBeVisible();
   });
 
   test("shows error on invalid credentials", async ({ page }) => {

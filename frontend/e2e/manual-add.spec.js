@@ -14,10 +14,54 @@ const itemsWithBacon = () => {
   return items;
 };
 
+// The form is collapsed behind a toggle on load; every spec that drives it
+// must open it first.
+const openManualAdd = (page) => page.getByRole("button", { name: "Manually add" }).click();
+
 test.describe("Manual Add Form", () => {
+  test("form is hidden on load and revealed by the Manually add toggle", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    await authenticate(page);
+
+    await expect(page.getByRole("heading", { name: "Manual Add" })).toHaveCount(0);
+    await expect(page.getByPlaceholder("e.g. Chicken Breast")).toHaveCount(0);
+    await expect(page.locator(".manual-add-form")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Manually add" })).toBeVisible();
+
+    await openManualAdd(page);
+
+    await expect(page.getByRole("heading", { name: "Manual Add" })).toBeVisible();
+    await expect(page.getByPlaceholder("e.g. Chicken Breast")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add Item" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close" })).toBeVisible();
+  });
+
+  test("refetches shelves each time the form is opened", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    const shelfGets = [];
+    page.on("request", (req) => {
+      if (req.method() === "GET" && req.url().includes("/api/shelves")) shelfGets.push(req.url());
+    });
+    await authenticate(page);
+
+    // ItemTable already loads shelves at boot; take its requests as the
+    // baseline and assert the form adds exactly one GET per open (no
+    // mount-time snapshot of its own).
+    const baseline = shelfGets.length;
+
+    await openManualAdd(page);
+    await expect(page.getByRole("button", { name: "Close" })).toBeVisible();
+    await expect.poll(() => shelfGets.length).toBe(baseline + 1);
+
+    await page.getByRole("button", { name: "Close" }).click();
+    await openManualAdd(page);
+    await expect.poll(() => shelfGets.length).toBe(baseline + 2);
+  });
+
   test("adds a new item without barcode", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Pizza Rolls");
     await page.getByRole("button", { name: "Add Item" }).click();
@@ -29,6 +73,7 @@ test.describe("Manual Add Form", () => {
   test("adds a new item with a barcode", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Beef Steak");
     await page.getByPlaceholder("Optional").fill("99999");
@@ -40,6 +85,7 @@ test.describe("Manual Add Form", () => {
   test("adds with custom quantity", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Family Meal");
     await page.locator(".manual-add-form input[type='number']").fill("7");
@@ -51,6 +97,7 @@ test.describe("Manual Add Form", () => {
   test("shows validation error for empty name", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("");
     await page.getByRole("button", { name: "Add Item" }).click();
@@ -61,6 +108,7 @@ test.describe("Manual Add Form", () => {
   test("shows duplicate offer when barcode already exists", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Another Chicken");
     await page.getByPlaceholder("Optional").fill("12345");
@@ -76,6 +124,7 @@ test.describe("Manual Add Form", () => {
   test("resolve duplicate offer via increment", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Another Chicken");
     await page.getByPlaceholder("Optional").fill("12345");
@@ -90,6 +139,7 @@ test.describe("Manual Add Form", () => {
   test("dismiss duplicate offer", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Another Chicken");
     await page.getByPlaceholder("Optional").fill("12345");
@@ -105,6 +155,7 @@ test.describe("Manual Add Form", () => {
   test("clears form after successful add", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("Test Clear");
     await page.getByPlaceholder("Optional").fill("test-clear");
@@ -112,6 +163,8 @@ test.describe("Manual Add Form", () => {
 
     await expect(page.getByPlaceholder("e.g. Chicken Breast")).toHaveValue("");
     await expect(page.getByPlaceholder("Optional")).toHaveValue("");
+    // Multi-add flow: the form stays open after success.
+    await expect(page.getByRole("button", { name: "Add Item" })).toBeVisible();
   });
 });
 
@@ -123,6 +176,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
       if (req.url().includes("/api/search-items")) searchCalls.push(req.url());
     });
     await authenticate(page);
+    await openManualAdd(page);
 
     const nameInput = page.getByPlaceholder("e.g. Chicken Breast");
     await nameInput.pressSequentially("chick", { delay: 20 });
@@ -151,6 +205,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
   test("selecting an out-of-stock item enters restock mode", async ({ page }) => {
     await setupApiMocks(page, itemsWithBacon());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("bacon");
     await page.getByRole("button", { name: "Bacon (out of stock)" }).click();
@@ -165,6 +220,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
   test("submitting a restock posts the exact body and resets the form", async ({ page }) => {
     await setupApiMocks(page, itemsWithBacon());
     await authenticate(page);
+    await openManualAdd(page);
 
     let restockBody = null;
     page.on("request", (req) => {
@@ -185,6 +241,8 @@ test.describe("Manual Add — Restock Autocomplete", () => {
     await expect(page.getByPlaceholder("e.g. Chicken Breast")).toHaveValue("");
     await expect(page.locator(".manual-add-form input[type='number']")).toHaveValue("1");
     await expect(page.getByPlaceholder("Optional")).toBeVisible();
+    // Multi-add flow: a successful restock keeps the form open.
+    await expect(page.getByRole("button", { name: "Add Item", exact: true })).toBeVisible();
   });
 
   test("restock failure keeps the chip for retry", async ({ page }) => {
@@ -198,6 +256,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
       });
     });
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("bacon");
     await page.getByRole("button", { name: "Bacon (out of stock)" }).click();
@@ -214,6 +273,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
   test("x exits restock mode and restores the typed query", async ({ page }) => {
     await setupApiMocks(page, itemsWithBacon());
     await authenticate(page);
+    await openManualAdd(page);
 
     await page.getByPlaceholder("e.g. Chicken Breast").fill("bacon");
     await page.getByRole("button", { name: "Bacon (out of stock)" }).click();
@@ -231,6 +291,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
   test("unmatched name still creates a new item", async ({ page }) => {
     await setupApiMocks(page, itemsWithBacon());
     await authenticate(page);
+    await openManualAdd(page);
 
     let restockCalled = false;
     page.on("request", (req) => {
@@ -249,6 +310,7 @@ test.describe("Manual Add — Restock Autocomplete", () => {
   test("Escape and click-outside close the dropdown", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
+    await openManualAdd(page);
 
     const nameInput = page.getByPlaceholder("e.g. Chicken Breast");
     await nameInput.fill("chick");

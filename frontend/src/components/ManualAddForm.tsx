@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import { api } from "../api";
 import { bumpItemsVersion, flashStatus } from "../store";
 import type { Item, Shelf, StatusFeedback, DuplicateOfferData } from "../types";
@@ -8,6 +8,7 @@ import StatusMessage from "./StatusMessage";
 import DuplicateOffer from "./DuplicateOffer";
 
 export default function ManualAddForm(props: { listId: number }) {
+  const [open, setOpen] = createSignal(false);
   const [name, setName] = createSignal("");
   const [barcode, setBarcode] = createSignal("");
   const [quantity, setQuantity] = createSignal(1);
@@ -35,12 +36,26 @@ export default function ManualAddForm(props: { listId: number }) {
     }
   }
 
-  onMount(async () => {
+  // Shelves are fetched on every open (not once on mount): the form starts
+  // closed, and a mount-time snapshot went stale whenever shelves changed.
+  async function loadShelves() {
     try {
       const data = await api.getShelves(props.listId);
       setShelves(data);
+      // A selection pointing at a shelf outside this list must not be
+      // submitted — fall back to the first shelf of the fresh set.
+      if (!data.some((s) => s.id === shelfId())) setShelfId(data[0]?.id ?? 1);
     } catch (_) { flashStatus("Failed to load shelves"); }
-  });
+  }
+
+  function handleToggle() {
+    if (open()) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    void loadShelves();
+  }
 
   function handleNameInput(e: Event) {
     const val = (e.target as HTMLInputElement).value;
@@ -167,119 +182,125 @@ export default function ManualAddForm(props: { listId: number }) {
 
   return (
     <div>
-      <h3 class="mb-h">Manual Add</h3>
+      <button type="button" class="outline" onClick={handleToggle}>
+        {open() ? "Close" : "Manually add"}
+      </button>
 
-      <StatusMessage message={message()} />
+      <Show when={open()}>
+        <h3 class="mb-h">Manual Add</h3>
 
-      {duplicateOffer() && (
-        <DuplicateOffer
-          barcode={duplicateOffer()!.barcode}
-          existing={duplicateOffer()!.existing}
-          showModeToggle={true}
-          onResolve={handleDuplicateResolve}
-          onDismiss={() => setDuplicateOffer(null)}
-        />
-      )}
+        <StatusMessage message={message()} />
 
-      <form onSubmit={handleSubmit} class="manual-add-form">
-        <div class="manual-add-name" onFocusOut={handleNameFocusOut}>
-          <label class="no-mb" style="flex-basis:100%">
-            Name *
-            <Show
-              when={restockItem()}
-              fallback={
-                <input
-                  type="text"
-                  value={name()}
-                  onInput={handleNameInput}
-                  onKeyDown={handleNameKeyDown}
-                  placeholder="e.g. Chicken Breast"
-                  maxlength="100"
-                  required
-                  class="no-mb"
-                />
-              }
-            >
-              <div class="restock-chip">
-                <span class="restock-chip-name">{restockItem()!.name}</span>
-                <button
-                  type="button"
-                  class="remove-btn"
-                  aria-label="Exit restock"
-                  onClick={exitRestock}
-                >
-                  ×
-                </button>
-              </div>
-            </Show>
-          </label>
-          <Show when={showDropdown() && !restockItem() && name().trim()}>
-            <div class="link-barcode-results manual-add-dropdown">
+        {duplicateOffer() && (
+          <DuplicateOffer
+            barcode={duplicateOffer()!.barcode}
+            existing={duplicateOffer()!.existing}
+            showModeToggle={true}
+            onResolve={handleDuplicateResolve}
+            onDismiss={() => setDuplicateOffer(null)}
+          />
+        )}
+
+        <form onSubmit={handleSubmit} class="manual-add-form">
+          <div class="manual-add-name" onFocusOut={handleNameFocusOut}>
+            <label class="no-mb" style="flex-basis:100%">
+              Name *
               <Show
-                when={results().length > 0}
-                fallback={<p class="center-text">No items found for "{name()}"</p>}
+                when={restockItem()}
+                fallback={
+                  <input
+                    type="text"
+                    value={name()}
+                    onInput={handleNameInput}
+                    onKeyDown={handleNameKeyDown}
+                    placeholder="e.g. Chicken Breast"
+                    maxlength="100"
+                    required
+                    class="no-mb"
+                  />
+                }
               >
-                {results().map((item) => (
+                <div class="restock-chip">
+                  <span class="restock-chip-name">{restockItem()!.name}</span>
                   <button
                     type="button"
-                    class="link-barcode-item"
-                    onMouseDown={(e) => {
-                      e.preventDefault(); // keep input focus so blur can't race the pick
-                      selectForRestock(item);
-                    }}
+                    class="remove-btn"
+                    aria-label="Exit restock"
+                    onClick={exitRestock}
                   >
-                    {item.name}{" "}
-                    <small>
-                      ({totalCount(item) > 0 ? `${totalCount(item)} in stock` : "out of stock"})
-                    </small>
+                    ×
                   </button>
-                ))}
+                </div>
               </Show>
-            </div>
-          </Show>
-        </div>
-        <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;max-width:120px">
-          Shelf
-          <select
-            value={String(shelfId())}
-            onChange={(e) => setShelfId(Number((e.target as HTMLSelectElement).value))}
-            class="no-mb"
-          >
-            {shelves().map((s) => (
-              <option value={String(s.id)}>{s.name}</option>
-            ))}
-          </select>
-        </label>
-        <div style="display:flex;gap:0.5rem;flex:1">
-          <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;flex:1">
-            Qty
-            <input
-              type="number"
-              min="1"
-              max="9999"
-              value={quantity()}
-              onInput={(e) => setQuantity(parseInt((e.target as HTMLInputElement).value, 10) || 1)}
+            </label>
+            <Show when={showDropdown() && !restockItem() && name().trim()}>
+              <div class="link-barcode-results manual-add-dropdown">
+                <Show
+                  when={results().length > 0}
+                  fallback={<p class="center-text">No items found for "{name()}"</p>}
+                >
+                  {results().map((item) => (
+                    <button
+                      type="button"
+                      class="link-barcode-item"
+                      onMouseDown={(e) => {
+                        e.preventDefault(); // keep input focus so blur can't race the pick
+                        selectForRestock(item);
+                      }}
+                    >
+                      {item.name}{" "}
+                      <small>
+                        ({totalCount(item) > 0 ? `${totalCount(item)} in stock` : "out of stock"})
+                      </small>
+                    </button>
+                  ))}
+                </Show>
+              </div>
+            </Show>
+          </div>
+          <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;max-width:120px">
+            Shelf
+            <select
+              value={String(shelfId())}
+              onChange={(e) => setShelfId(Number((e.target as HTMLSelectElement).value))}
               class="no-mb"
-              style="width:100%"
-            />
+            >
+              {shelves().map((s) => (
+                <option value={String(s.id)}>{s.name}</option>
+              ))}
+            </select>
           </label>
-          <Show when={!restockItem()}>
+          <div style="display:flex;gap:0.5rem;flex:1">
             <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;flex:1">
-              Barcode
+              Qty
               <input
-                type="text"
-                value={barcode()}
-                onInput={(e) => setBarcode((e.target as HTMLInputElement).value)}
-                placeholder="Optional"
+                type="number"
+                min="1"
+                max="9999"
+                value={quantity()}
+                onInput={(e) => setQuantity(parseInt((e.target as HTMLInputElement).value, 10) || 1)}
                 class="no-mb"
+                style="width:100%"
               />
             </label>
-          </Show>
-        </div>
-        <button type="submit" aria-busy={loading()}>
-          {restockItem() ? "Restock" : "Add Item"}
-        </button>
-      </form>
+            <Show when={!restockItem()}>
+              <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;flex:1">
+                Barcode
+                <input
+                  type="text"
+                  value={barcode()}
+                  onInput={(e) => setBarcode((e.target as HTMLInputElement).value)}
+                  placeholder="Optional"
+                  class="no-mb"
+                />
+              </label>
+            </Show>
+          </div>
+          <button type="submit" aria-busy={loading()}>
+            {restockItem() ? "Restock" : "Add Item"}
+          </button>
+        </form>
+      </Show>
     </div>
   );
 }
