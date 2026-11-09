@@ -317,6 +317,7 @@ test.describe("Scanner — Shelf Select", () => {
       prompt.className = "barcode-prompt";
       prompt.innerHTML = `
         <p>New barcode: <strong>NEW-999</strong></p>
+        <label>Shelf<select><option value="1">Shelf 1</option></select></label>
         <div class="barcode-actions">
           <button type="button">Create new item</button>
           <button type="button" class="secondary outline">Ignore</button>
@@ -325,8 +326,9 @@ test.describe("Scanner — Shelf Select", () => {
       document.querySelector(".mt-h")?.appendChild(prompt);
     });
 
-    // Now shelf select should appear (because prompt is active)
-    const shelfSelect = page.locator("label:has-text('Shelf') select");
+    // Now shelf select should appear (because prompt is active) — scoped to
+    // the scanner area; the manual-add form's shelf select is not a stand-in.
+    const shelfSelect = page.locator(".mt-h label:has-text('Shelf') select");
     await expect(shelfSelect).toBeVisible();
     await expect(shelfSelect).toHaveValue("1");
   });

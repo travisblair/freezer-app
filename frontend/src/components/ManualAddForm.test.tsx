@@ -25,6 +25,79 @@ async function flush() {
   await Promise.resolve();
 }
 
+/** Click the closed form's toggle so the form content (and shelves) mount. */
+function openForm() {
+  fireEvent.click(screen.getByRole("button", { name: "Manually add" }));
+}
+
+describe("ManualAddForm toggle", () => {
+  beforeEach(() => {
+    vi.mocked(api.getShelves).mockClear();
+    vi.mocked(api.getShelves).mockResolvedValue([{ id: 1, name: "Shelf 1" } as Shelf]);
+    vi.mocked(api.create).mockReset();
+  });
+
+  it("renders only the toggle button while closed", () => {
+    render(() => <ManualAddForm listId={1} />);
+
+    const toggle = screen.getByRole("button", { name: "Manually add" });
+    expect(toggle.getAttribute("type")).toBe("button");
+    expect(toggle.className).toContain("outline");
+    expect(screen.queryByText("Manual Add")).toBeNull();
+    expect(screen.queryByPlaceholderText("e.g. Chicken Breast")).toBeNull();
+    expect(document.querySelector(".manual-add-form")).toBeNull();
+    expect(api.getShelves).not.toHaveBeenCalled(); // nothing loaded while closed
+  });
+
+  it("reveals the form on click and hides it again on Close", () => {
+    render(() => <ManualAddForm listId={1} />);
+
+    openForm();
+    expect(screen.getByText("Manual Add")).toBeTruthy();
+    expect(screen.getByPlaceholderText("e.g. Chicken Breast")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add Item" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByText("Manual Add")).toBeNull();
+    expect(document.querySelector(".manual-add-form")).toBeNull();
+    expect(screen.getByRole("button", { name: "Manually add" })).toBeTruthy();
+  });
+
+  it("refetches shelves on every open", async () => {
+    render(() => <ManualAddForm listId={1} />);
+
+    openForm();
+    await flush();
+    expect(api.getShelves).toHaveBeenCalledTimes(1);
+    expect(api.getShelves).toHaveBeenCalledWith(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    openForm();
+    await flush();
+    expect(api.getShelves).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the form open after a successful add", async () => {
+    vi.mocked(api.create).mockResolvedValue({ id: 9, name: "Pizza Rolls" } as Item);
+    render(() => <ManualAddForm listId={1} />);
+    openForm();
+    await flush(); // shelves load
+
+    fireEvent.input(screen.getByPlaceholderText("e.g. Chicken Breast"), {
+      target: { value: "Pizza Rolls" },
+    });
+    fireEvent.submit(screen.getByPlaceholderText("e.g. Chicken Breast").closest("form")!);
+    await flush();
+
+    expect(screen.getByText('Added "Pizza Rolls"')).toBeTruthy();
+    // Multi-add flow: success must not collapse the form.
+    expect(screen.getByText("Manual Add")).toBeTruthy();
+    expect(screen.getByPlaceholderText("e.g. Chicken Breast")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add Item" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Manually add" })).toBeNull();
+  });
+});
+
 describe("ManualAddForm 409 handling", () => {
   it("shows an error instead of crashing when the 409 carries no item", async () => {
     // The backend's UNIQUE-constraint race fallback returns 409 with
@@ -39,6 +112,7 @@ describe("ManualAddForm 409 handling", () => {
     );
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const nameInput = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(nameInput, { target: { value: "Milk" } });
 
@@ -64,11 +138,12 @@ describe("ManualAddForm restock autocomplete", () => {
     vi.useRealTimers();
   });
 
-  /** Render the form and pick `item` out of the debounced results. */
+  /** Render the form, open it, and pick `item` out of the debounced results. */
   async function renderAndSelect(query: string, item: Item) {
     vi.useFakeTimers();
     vi.mocked(api.searchItems).mockResolvedValue([item]);
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: query } });
     await vi.advanceTimersByTimeAsync(LINK_SEARCH_DEBOUNCE_MS);
@@ -84,6 +159,7 @@ describe("ManualAddForm restock autocomplete", () => {
     ]);
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: "c" } });
     fireEvent.input(input, { target: { value: "ch" } });
@@ -105,6 +181,7 @@ describe("ManualAddForm restock autocomplete", () => {
     vi.mocked(api.searchItems).mockResolvedValue([]);
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: "zzz" } });
     await vi.advanceTimersByTimeAsync(LINK_SEARCH_DEBOUNCE_MS);
@@ -132,6 +209,7 @@ describe("ManualAddForm restock autocomplete", () => {
     vi.mocked(api.searchItems).mockResolvedValue([bacon()]);
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: "ba" } });
     await vi.advanceTimersByTimeAsync(LINK_SEARCH_DEBOUNCE_MS);
@@ -169,6 +247,8 @@ describe("ManualAddForm restock autocomplete", () => {
     expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("1");
     // Shelf resets to the first shelf.
     expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("1");
+    // Multi-add flow: a successful restock keeps the form open too.
+    expect(screen.getByText("Manual Add")).toBeTruthy();
   });
 
   it("keeps the selection and stays in restock mode when restock fails", async () => {
@@ -211,6 +291,7 @@ describe("ManualAddForm restock autocomplete", () => {
     vi.mocked(api.create).mockResolvedValue({ id: 9, name: "Pizza Rolls" } as Item);
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     await flush(); // shelves load
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: "Pizza Rolls" } });
@@ -234,6 +315,7 @@ describe("ManualAddForm restock autocomplete", () => {
     vi.mocked(api.searchItems).mockReturnValue(pending);
 
     render(() => <ManualAddForm listId={1} />);
+    openForm();
     const input = screen.getByPlaceholderText("e.g. Chicken Breast");
     fireEvent.input(input, { target: { value: "milk" } });
     vi.advanceTimersByTime(LINK_SEARCH_DEBOUNCE_MS); // debounce fires -> fetch starts (pending)
