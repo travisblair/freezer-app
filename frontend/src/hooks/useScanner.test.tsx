@@ -3,6 +3,8 @@ import { render } from "@solidjs/testing-library";
 import { useScanner } from "./useScanner";
 import type { ScannerControls } from "./useScanner";
 import { api } from "../api";
+import { statusMessage } from "../store";
+import type { Item } from "../types";
 
 const camMocks = vi.hoisted(() => ({
   start: vi.fn().mockResolvedValue(undefined),
@@ -72,68 +74,82 @@ describe("useScanner 409 handling", () => {
   });
 });
 
-describe("useScanner shelf resolution", () => {
-  it("re-arms the shelf pick and scans a known in-stock item to its first shelf", async () => {
-    vi.mocked(api.getItem).mockResolvedValue({
-      found: true,
-      item: {
-        id: 1,
-        name: "Eggs",
-        shelves: [{ id: 1, itemId: 1, shelfId: 3, count: 2 }],
-      },
-    });
+describe("useScanner known-barcode shelf modal", () => {
+  const eggs: Item = {
+    id: 1,
+    name: "Eggs",
+    shelves: [{ id: 1, itemId: 1, shelfId: 3, count: 2 }],
+  };
+
+  it("opens the shelf prompt on a known barcode instead of auto-scanning", async () => {
+    vi.mocked(api.getItem).mockResolvedValue({ found: true, item: eggs });
 
     let hook: ScannerControls | null = null;
     render(() => <TestHarness onHook={(c) => { hook = c; }} />);
     await vi.waitFor(() => expect(hook).not.toBeNull());
 
+    await hook!.toggleExpanded();
     // A leftover pick from a previous create flow must not leak through.
     hook!.setSelectedShelfId(2);
     const onDecode = await captureDecode(hook!);
-    onDecode("REARM-1");
+    onDecode("MODAL-1");
 
-    await vi.waitFor(() =>
-      expect(api.scan).toHaveBeenCalledWith("REARM-1", "increment", 1, 3),
-    );
+    await vi.waitFor(() => expect(hook!.scanPrompt()).not.toBeNull());
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(hook!.scanPrompt()!.barcode).toBe("MODAL-1");
+    expect(hook!.scanPrompt()!.item.name).toBe("Eggs");
+    expect(camMocks.stop).toHaveBeenCalled();
+    expect(hook!.scanning()).toBe(false);
     expect(hook!.selectedShelfId()).toBe(1);
   });
 
-  it("scans a known out-of-stock item back to its remembered shelf", async () => {
-    vi.mocked(api.getItem).mockResolvedValue({
-      found: true,
-      item: { id: 2, name: "Bacon", lastShelfId: 2 },
-    });
+  it("confirms with the picked shelf, qty and decrement mode, then clears the prompt", async () => {
+    vi.mocked(api.getItem).mockResolvedValue({ found: true, item: eggs });
+
+    let hook: ScannerControls | null = null;
+    render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+    await vi.waitFor(() => expect(hook).not.toBeNull());
+
+    await hook!.toggleExpanded();
+    hook!.setMode("decrement");
+    hook!.setQuantity(2);
+    const onDecode = await captureDecode(hook!);
+    onDecode("MODAL-2");
+    await vi.waitFor(() => expect(hook!.scanPrompt()).not.toBeNull());
+
+    await hook!.handleConfirmScanShelf(5, 3);
+
+    expect(api.scan).toHaveBeenCalledTimes(1);
+    expect(api.scan).toHaveBeenCalledWith("MODAL-2", "decrement", 3, 5);
+    expect(hook!.scanPrompt()).toBeNull();
+    expect(hook!.feedback()?.type).toBe("success");
+    expect(hook!.quantity()).toBe(1);
+    // Success collapses the scanner like the other scan paths.
+    expect(hook!.expanded()).toBe(false);
+  });
+
+  it("keeps the prompt open and flashes the error when the scan is rejected", async () => {
+    vi.mocked(api.getItem).mockResolvedValue({ found: true, item: eggs });
+    vi.mocked(api.scan).mockRejectedValue(
+      Object.assign(new Error("not enough stock"), {
+        status: 409,
+        error: "Not enough stock to remove",
+      }),
+    );
 
     let hook: ScannerControls | null = null;
     render(() => <TestHarness onHook={(c) => { hook = c; }} />);
     await vi.waitFor(() => expect(hook).not.toBeNull());
 
     const onDecode = await captureDecode(hook!);
-    onDecode("REARM-2");
+    onDecode("MODAL-3");
+    await vi.waitFor(() => expect(hook!.scanPrompt()).not.toBeNull());
 
-    await vi.waitFor(() =>
-      expect(api.scan).toHaveBeenCalledWith("REARM-2", "increment", 1, 2),
-    );
-    // The dropdown must not adopt the resolved shelf — next prompt starts
-    // fresh at shelf 1.
-    expect(hook!.selectedShelfId()).toBe(1);
-  });
+    await hook!.handleConfirmScanShelf(3, 9);
 
-  it("scans a known out-of-stock item with no memory to shelf 1", async () => {
-    vi.mocked(api.getItem).mockResolvedValue({
-      found: true,
-      item: { id: 3, name: "Bread" },
-    });
-
-    let hook: ScannerControls | null = null;
-    render(() => <TestHarness onHook={(c) => { hook = c; }} />);
-    await vi.waitFor(() => expect(hook).not.toBeNull());
-
-    const onDecode = await captureDecode(hook!);
-    onDecode("REARM-3");
-
-    await vi.waitFor(() =>
-      expect(api.scan).toHaveBeenCalledWith("REARM-3", "increment", 1, 1),
-    );
+    expect(api.scan).toHaveBeenCalledTimes(1);
+    expect(hook!.scanPrompt()).not.toBeNull();
+    expect(hook!.scanPrompt()!.barcode).toBe("MODAL-3");
+    expect(statusMessage()?.text).toBe("Not enough stock to remove");
   });
 });

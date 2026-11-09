@@ -1,4 +1,4 @@
-import type { Item } from "./types";
+import type { Item, Shelf } from "./types";
 
 /** Total quantity across all shelves for an item. */
 export function totalCount(item: Item): number {
@@ -15,10 +15,34 @@ export function getFirstShelfId(item: { shelves?: Partial<import("./types").Item
 }
 
 /** Which shelf a scan of this barcode should land on.
- *  In stock: first shelf (existing behavior). Out of stock: the shelf the
- *  item was last seen on, falling back to 1. Never inherits a UI pick —
- *  callers re-arm their shelf selection before each scan. */
-export function resolveScanShelf(item: Item): number {
+ *
+ *  Without `shelfOrder`: in stock → first shelf (existing behavior); out of
+ *  stock → the shelf the item was last seen on, falling back to 1. Never
+ *  inherits a UI pick — callers re-arm their shelf selection before each scan.
+ *
+ *  With `shelfOrder` (the list's shelves in display order): pick the item's
+ *  shelf that appears EARLIEST in that order (ties → smallest shelf id), so
+ *  the scan modal defaults to the topmost shelf the item already lives on.
+ *  If none of the item's shelves exist in the order (deleted shelf, empty
+ *  list), fall back to the no-order behavior. */
+export function resolveScanShelf(item: Item, shelfOrder?: Shelf[]): number {
+  if (shelfOrder && shelfOrder.length > 0 && item.shelves && item.shelves.length > 0) {
+    const positionById = new Map<number, number>();
+    shelfOrder.forEach((s, i) => {
+      // First occurrence wins; duplicate ids in a malformed order must not
+      // shift later positions.
+      if (!positionById.has(s.id)) positionById.set(s.id, i);
+    });
+    let best: { shelfId: number; index: number } | null = null;
+    for (const s of item.shelves) {
+      const index = positionById.get(s.shelfId);
+      if (index === undefined) continue;
+      if (!best || index < best.index || (index === best.index && s.shelfId < best.shelfId)) {
+        best = { shelfId: s.shelfId, index };
+      }
+    }
+    if (best) return best.shelfId;
+  }
   if (item.shelves && item.shelves.length > 0) {
     return getFirstShelfId(item);
   }
