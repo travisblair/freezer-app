@@ -78,6 +78,41 @@ describe("useItemSearch", () => {
     });
   });
 
+  describe("silent background loads", () => {
+    it("shows loading only on the first load; later loads update items silently", async () => {
+      const getItemsMock = vi.mocked(api.getItems);
+      getItemsMock.mockReset();
+
+      let resolveFirst!: (v: Item[]) => void;
+      const firstReq = new Promise<Item[]>((res) => { resolveFirst = res; });
+      let resolveSecond!: (v: Item[]) => void;
+      const secondReq = new Promise<Item[]>((res) => { resolveSecond = res; });
+      getItemsMock
+        .mockImplementationOnce(() => firstReq)
+        .mockImplementationOnce(() => secondReq);
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      // The mount effect is the one non-silent load: it owns the spinner.
+      await vi.waitFor(() => expect(hook!.loading()).toBe(true));
+
+      resolveFirst([]);
+      await vi.waitFor(() => expect(hook!.loading()).toBe(false));
+
+      // A later explicit load is silent: loading never flips back to true
+      // while the response still updates the items list.
+      const p = hook!.loadItems();
+      expect(hook!.loading()).toBe(false);
+
+      resolveSecond([{ id: 2, name: "Later" } as Item]);
+      await p;
+      await vi.waitFor(() => expect(items()).toEqual([{ id: 2, name: "Later" }]));
+      expect(hook!.loading()).toBe(false);
+    });
+  });
+
   describe("stale responses", () => {
     it("ignores an older response that lands after a newer one", async () => {
       let resolveOld!: (v: Item[]) => void;
