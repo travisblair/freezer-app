@@ -3,7 +3,7 @@ import { render } from "@solidjs/testing-library";
 import { useItemSearch } from "./useItemSearch";
 import type { ItemSearchControls } from "./useItemSearch";
 import { api } from "../api";
-import { items, statusMessage, setStatusMessage } from "../store";
+import { items, setItems, statusMessage, setStatusMessage } from "../store";
 import type { Item, Shelf } from "../types";
 
 // Mock api module — silence network calls
@@ -148,6 +148,28 @@ describe("useItemSearch", () => {
       expect(items()).toEqual([{ id: 2, name: "New" }]);
       // The newest request also owns the loading flag.
       expect(hook!.loading()).toBe(false);
+    });
+  });
+
+  describe("invalidateLoads", () => {
+    it("discards a load response that was already in flight", async () => {
+      setItems([]);
+      let resolveFirst!: (v: Item[]) => void;
+      const firstReq = new Promise<Item[]>((res) => { resolveFirst = res; });
+      const getItemsMock = vi.mocked(api.getItems);
+      getItemsMock.mockReset();
+      getItemsMock.mockImplementationOnce(() => firstReq);
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      // The mount load is in flight. A count tap invalidates it; its late
+      // response must NOT overwrite the (optimistic) store.
+      hook!.invalidateLoads();
+      resolveFirst([{ id: 9, name: "Stale" } as Item]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(items()).toEqual([]);
     });
   });
 

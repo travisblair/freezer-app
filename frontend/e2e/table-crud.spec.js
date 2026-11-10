@@ -246,4 +246,78 @@ test.describe("Item Table — Count Updates", () => {
     expect(patches).toBe(1);
     expect(await page.evaluate(() => window.__loadingSeen)).toBe(false);
   });
+
+  test("rapid + taps settle on the final value without a stale-reload bounce", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+
+    // Slow the items reads so the reconcile GET started by the FIRST PATCH is
+    // still in flight when the second tap lands — the exact window where the
+    // old code let that stale read overwrite the newer optimistic count.
+    await page.route(/\/api\/items(\?.*)?$/, async (route) => {
+      await new Promise((r) => setTimeout(r, 300));
+      await route.fallback();
+    });
+
+    // Aborted PATCH requests still surface here; keep every body so the LAST
+    // one can be checked against the final rendered value.
+    const patchBodies = [];
+    page.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() === "PATCH" && /^\/api\/item-shelf\/\d+$/.test(path)) {
+        try { patchBodies.push(req.postDataJSON()); } catch { /* no JSON body */ }
+      }
+    });
+
+    await authenticate(page);
+
+    const row = itemRow(page, "Chicken Breast");
+    const countInput = row.locator(".count-input");
+    await expect(countInput).toHaveValue("3");
+
+    // Sample the rendered count during the whole race: it must never dip
+    // below the newest tap's value (that dip WAS the bounce).
+    await page.evaluate(() => {
+      window.__countHistory = [];
+      window.__countFailSeen = false;
+      window.__countTimer = setInterval(() => {
+        const tr = [...document.querySelectorAll("tbody tr")]
+          .find((r) => r.textContent.includes("Chicken Breast"));
+        const input = tr && tr.querySelector(".count-input");
+        if (input) window.__countHistory.push(Number(input.value));
+        if (document.body.textContent.includes("Failed to update count")) {
+          window.__countFailSeen = true;
+        }
+      }, 20);
+    });
+
+    await row.locator(".count-plus").click(); // 3 -> 4
+    await expect(countInput).toHaveValue("4");
+    // Wait until the first debounced PATCH is on the wire.
+    await expect.poll(() => patchBodies.length, { timeout: 5000, intervals: [50] }).toBe(1);
+
+    await row.locator(".count-plus").click(); // 4 -> 5, supersedes the first
+    await expect(countInput).toHaveValue("5");
+    await page.evaluate(() => { window.__mark = window.__countHistory.length; });
+
+    await expect.poll(() => patchBodies.length, { timeout: 5000, intervals: [50] }).toBeGreaterThanOrEqual(2);
+    await page.waitForTimeout(800); // let the reconcile reload(s) land
+
+    const state = await page.evaluate(() => {
+      clearInterval(window.__countTimer);
+      return {
+        after: window.__countHistory.slice(window.__mark ?? 0),
+        failSeen: window.__countFailSeen ||
+          document.body.textContent.includes("Failed to update count"),
+      };
+    });
+
+    await expect(countInput).toHaveValue("5");
+    expect(state.failSeen).toBe(false);
+    expect(state.after.length).toBeGreaterThan(0);
+    expect(Math.min(...state.after)).toBeGreaterThanOrEqual(5);
+    // The surviving PATCH carries the final value; a superseded in-flight
+    // PATCH may also appear here (aborted client-side), so only the last
+    // body is asserted.
+    expect(patchBodies[patchBodies.length - 1].count).toBe(5);
+  });
 });
