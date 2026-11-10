@@ -5,7 +5,7 @@ import {
   createSortable, maybeTransformStyle,
 } from "@thisbeyond/solid-dnd";
 import type { DragEvent as DndDragEvent } from "@thisbeyond/solid-dnd";
-import { totalCount, createPerKeyDebouncer } from "../helpers";
+import { createPerKeyDebouncer } from "../helpers";
 import { api } from "../api";
 import {
   items, setItems, searchQuery, showOutOfStock, setShowOutOfStock,
@@ -21,6 +21,178 @@ import BulkMoveModal from "./BulkMoveModal";
 import type { BulkMoveItemData } from "./BulkMoveModal";
 
 type ShelfMap = Map<number, Map<number, number>>;
+
+type ShelfRow = { item: Item; count: number };
+
+/** itemId -> (shelfId -> count), built from the store on each call. */
+function smap(): ShelfMap {
+  const m: ShelfMap = new Map();
+  for (const item of items()) {
+    const im = new Map<number, number>();
+    if (item.shelves) for (const s of item.shelves) im.set(s.shelfId, s.count);
+    m.set(item.id, im);
+  }
+  return m;
+}
+
+/** Rows for one shelf, honoring the out-of-stock toggle. */
+function getItems(shelfId: number | null, sm: ShelfMap): ShelfRow[] {
+  const r: ShelfRow[] = [];
+  for (const item of items()) {
+    const im = sm.get(item.id);
+    if (!im) continue;
+    if (shelfId === null) {
+      let t = 0; for (const c of im.values()) t += c;
+      if (showOutOfStock() || t > 0) r.push({ item, count: t });
+    } else {
+      const c = im.get(shelfId);
+      if (c !== undefined && (showOutOfStock() || c > 0)) r.push({ item, count: c });
+    }
+  }
+  return r;
+}
+
+interface ShelfSectionProps {
+  shelf: Shelf;
+  rows: ShelfRow[];
+  visible: ShelfRow[];
+  collapsed: boolean;
+  reorderEnabled: boolean;
+  renaming: boolean;
+  renameValue: string;
+  openKebab: number;
+  onToggle: () => void;
+  onRenameValue: (v: string) => void;
+  onStartRename: () => void;
+  onCancelRename: () => void;
+  onSubmitRename: () => void;
+  onDeleteShelf: () => void;
+  onToggleKebab: (key: number) => void;
+  onEdit: (item: Item) => void;
+  onMove: (item: Item, shelfId: number, count: number) => void;
+  onHardDelete: (item: Item) => void;
+  onRestore: (item: Item) => void;
+  onUpdateCount: (rowId: number, value: number) => void;
+}
+
+/**
+ * One shelf accordion. This MUST be its own component: createSortable
+ * registers onMount/onCleanup with the current owner, and a component
+ * boundary is the only scope that lives exactly as long as the element.
+ * Calling createSortable from a render map (or an inline component
+ * redefined per parent render) bound those hooks to an ephemeral scope —
+ * the lib removed every draggable right after registering it, and drags
+ * never reordered (caught by the e2e drag spec).
+ */
+function ShelfSection(props: ShelfSectionProps) {
+  const sortable = createSortable(props.shelf.id);
+  const hidden = props.collapsed;
+
+  return (
+    <div class="shelf-section" ref={sortable.ref} style={maybeTransformStyle(sortable.transform)}>
+      <div class="shelf-header" onMouseDown={props.onToggle}>
+        <span class="shelf-toggle">{hidden ? "\u25b6" : "\u25bc"}</span>
+        <span class="shelf-name">
+          {props.renaming ? (
+            <span>
+              <form onSubmit={e2 => { e2.preventDefault(); props.onSubmitRename(); }} onClick={e2 => e2.stopPropagation()} style="display:inline">
+                <input type="text" value={props.renameValue} onInput={e2 => props.onRenameValue((e2.target as HTMLInputElement).value)} onMouseDown={e2 => e2.stopPropagation()} style="width:100px;display:inline;margin:0" autofocus />
+              </form>
+              <button type="button" class="outline small-action" onMouseDown={e2 => e2.stopPropagation()} onClick={e2 => { e2.stopPropagation(); props.onCancelRename(); }} style="margin-left:4px">✕</button>
+            </span>
+          ) : props.shelf.name}
+        </span>
+        <span class="shelf-count">({props.visible.length} items)</span>
+        <div class="shelf-actions">
+          <button type="button" class="outline small-action" onMouseDown={e2 => { e2.stopPropagation(); props.onStartRename(); }}>✏️</button>
+          {props.shelf.id !== 1 && <button type="button" class="outline small-action" onMouseDown={e2 => { e2.stopPropagation(); props.onDeleteShelf(); }}>🗑️</button>}
+          {/* Drag grip: reordering is only offered on the unfiltered
+              list. The header's onMouseDown toggles collapse, so the
+              grip stops mousedown propagation. */}
+          <Show when={props.reorderEnabled}>
+            <button
+              type="button"
+              class="outline small-action shelf-grip"
+              title="Drag to reorder"
+              aria-label={`Reorder ${props.shelf.name}`}
+              disabled={props.renaming}
+              onMouseDown={e2 => e2.stopPropagation()}
+              {...sortable.dragActivators}
+            >⠿</button>
+          </Show>
+        </div>
+      </div>
+      <Show when={!hidden}>
+        <Show when={props.visible.length > 0}
+          fallback={<p class="center-text">No items available</p>}>
+        <table class="shelf-table">
+          <tbody>
+            <For each={props.rows}>
+              {({ item, count }) => {
+              const oos = count === 0;
+              const rowKey = item.id * 10000 + props.shelf.id;
+              return (
+                <tr class={oos ? "deleted-row" : ""}>
+                  <td class="cell-sm"><input type="checkbox" checked={selectedSet().has(item.id)} onChange={() => toggleSelect(item.id)} /></td>
+                  <td>{item.name}{oos && <span class="deleted-tag">(out of stock)</span>}</td>
+                  <td class="cell-sm count-cell">
+                    <div class="count-editor" data-shelf-id={(() => {
+                      const is = item.shelves?.find(s => s.shelfId === props.shelf.id);
+                      return is?.id ?? 0;
+                    })()}>
+                      <button type="button" class="count-btn count-minus" onClick={e => {
+                        const div = (e.target as HTMLElement).closest(".count-editor")!;
+                        const input = div.querySelector("input")!;
+                        const sid = Number(div.getAttribute("data-shelf-id"));
+                        const v = Math.max(0, (parseInt(input.value, 10) || 0) - 1);
+                        input.value = String(v);
+                        props.onUpdateCount(sid, v);
+                      }}>{count === 1 ? "🗑" : "−"}</button>
+                      <input
+                        type="number"
+                        min="0" max="9999"
+                        value={count}
+                        class="count-input"
+                        onChange={e => {
+                          const input = e.target as HTMLInputElement;
+                          const div = input.closest(".count-editor")!;
+                          const sid = Number(div.getAttribute("data-shelf-id"));
+                          const v = Math.max(0, Math.min(9999, parseInt(input.value, 10) || 0));
+                          input.value = String(v);
+                          props.onUpdateCount(sid, v);
+                        }}
+                      />
+                      <button type="button" class="count-btn count-plus" onClick={e => {
+                        const div = (e.target as HTMLElement).closest(".count-editor")!;
+                        const input = div.querySelector("input")!;
+                        const sid = Number(div.getAttribute("data-shelf-id"));
+                        const v = Math.min(9999, (parseInt(input.value, 10) || 0) + 1);
+                        input.value = String(v);
+                        props.onUpdateCount(sid, v);
+                      }}>+</button>
+                    </div>
+                  </td>
+                  <td class="cell-sm" style="position:relative">
+                    <button type="button" class="outline kebab-btn" onClick={e2 => { e2.stopPropagation(); props.onToggleKebab(rowKey); }}>⋮</button>
+                    <Show when={props.openKebab === rowKey}>
+                      <div class="kebab-menu">
+                        <div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onEdit(item), 0); }}>Edit</div>
+                        <div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onMove(item, props.shelf.id, count), 0); }}>Move</div>
+                        <Show when={!oos}><div class="kebab-item danger" onMouseDown={() => { setTimeout(() => props.onHardDelete(item), 0); }}>Delete</div></Show>
+                        <Show when={oos}><div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onRestore(item), 0); }}>Restore</div></Show>
+                      </div>
+                    </Show>
+                  </td>
+                </tr>
+              );
+            }}</For>
+          </tbody>
+        </table>
+        </Show>
+      </Show>
+    </div>
+  );
+}
 
 export default function ItemTable() {
   const { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, reorderShelf } = useItemSearch();
@@ -50,16 +222,6 @@ export default function ItemTable() {
 
   function toggleKebab(rowKey: number) {
     setOpenKebab(prev => prev === rowKey ? 0 : rowKey);
-  }
-
-  function smap(): ShelfMap {
-    const m: ShelfMap = new Map();
-    for (const item of items()) {
-      const im = new Map<number, number>();
-      if (item.shelves) for (const s of item.shelves) im.set(s.shelfId, s.count);
-      m.set(item.id, im);
-    }
-    return m;
   }
 
   /** Compute bulk move data from selected items + current shelf filter */
@@ -95,22 +257,6 @@ export default function ItemTable() {
     setCollapsed(prev => { const s = new Set(prev); s.has(id) ? s.delete(id) : s.add(id); return s; });
   }
 
-  function getItems(shelfId: number | null, sm: ShelfMap): { item: Item; count: number }[] {
-    const r: { item: Item; count: number }[] = [];
-    for (const item of items()) {
-      const im = sm.get(item.id);
-      if (!im) continue;
-      if (shelfId === null) {
-        let t = 0; for (const c of im.values()) t += c;
-        if (showOutOfStock() || t > 0) r.push({ item, count: t });
-      } else {
-        const c = im.get(shelfId);
-        if (c !== undefined && (showOutOfStock() || c > 0)) r.push({ item, count: c });
-      }
-    }
-    return r;
-  }
-
   async function reload() { try { await loadItems(); } catch (_) { flashStatus("Failed to reload items"); } }
   async function createShelf(e: Event) {
     e.preventDefault(); const n = newName().trim();
@@ -128,125 +274,6 @@ export default function ItemTable() {
   }
 
   const vs = () => selShelf() === null ? shelves() : shelves().filter(s => s.id === selShelf());
-
-  // Each shelf section is its OWN component: createSortable registers
-  // onMount/onCleanup with the current owner, and a component boundary is
-  // the only scope that lives exactly as long as the element. Calling
-  // createSortable from the parent's render map bound those hooks to an
-  // ephemeral scope, so the lib removed every draggable right after
-  // registering it and drags never reordered (caught by the e2e drag spec).
-  const ShelfSection = (props: { shelf: Shelf }) => {
-    const sortable = createSortable(props.shelf.id);
-    const si = getItems(props.shelf.id, smap());
-    const isCollapsed = collapsed().has(props.shelf.id);
-    const visible = si.filter(x => showOutOfStock() || x.count > 0);
-    const hidden = isCollapsed;
-
-    return (
-      <div class="shelf-section" ref={sortable.ref} style={maybeTransformStyle(sortable.transform)}>
-        <div class="shelf-header" onMouseDown={() => toggle(props.shelf.id)}>
-          <span class="shelf-toggle">{hidden ? "\u25b6" : "\u25bc"}</span>
-          <span class="shelf-name">
-            {renameId() === props.shelf.id ? (
-              <span>
-                <form onSubmit={e2 => { e2.preventDefault(); renameShelf(props.shelf.id); }} onClick={e2 => e2.stopPropagation()} style="display:inline">
-                  <input type="text" value={renameVal()} onInput={e2 => setRenameVal((e2.target as HTMLInputElement).value)} onMouseDown={e2 => e2.stopPropagation()} style="width:100px;display:inline;margin:0" autofocus />
-                </form>
-                <button type="button" class="outline small-action" onMouseDown={e2 => e2.stopPropagation()} onClick={e2 => { e2.stopPropagation(); setRenameId(null); }} style="margin-left:4px">✕</button>
-              </span>
-            ) : props.shelf.name}
-          </span>
-          <span class="shelf-count">({visible.length} items)</span>
-          <div class="shelf-actions">
-            <button type="button" class="outline small-action" onMouseDown={e2 => { e2.stopPropagation(); setRenameId(props.shelf.id); setRenameVal(props.shelf.name); }}>✏️</button>
-            {props.shelf.id !== 1 && <button type="button" class="outline small-action" onMouseDown={e2 => { e2.stopPropagation(); delShelf(props.shelf.id); }}>🗑️</button>}
-            {/* Drag grip: reordering is only offered on the unfiltered
-                list. The header's onMouseDown toggles collapse, so the
-                grip stops mousedown propagation. */}
-            <Show when={selShelf() === null}>
-              <button
-                type="button"
-                class="outline small-action shelf-grip"
-                title="Drag to reorder"
-                aria-label={`Reorder ${props.shelf.name}`}
-                disabled={renameId() === props.shelf.id}
-                onMouseDown={e2 => e2.stopPropagation()}
-                {...sortable.dragActivators}
-              >⠿</button>
-            </Show>
-          </div>
-        </div>
-        <Show when={!hidden}>
-          <Show when={visible.length > 0}
-            fallback={<p class="center-text">No items available</p>}>
-          <table class="shelf-table">
-            <tbody>
-              <For each={si}>
-                {({ item, count }) => {
-                const oos = count === 0;
-                const rowKey = item.id * 10000 + props.shelf.id;
-                return (
-                  <tr class={oos ? "deleted-row" : ""}>
-                    <td class="cell-sm"><input type="checkbox" checked={selectedSet().has(item.id)} onChange={() => toggleSelect(item.id)} /></td>
-                    <td>{item.name}{oos && <span class="deleted-tag">(out of stock)</span>}</td>
-                    <td class="cell-sm count-cell">
-                      <div class="count-editor" data-shelf-id={(() => {
-                        const is = item.shelves?.find(s => s.shelfId === props.shelf.id);
-                        return is?.id ?? 0;
-                      })()}>
-                        <button type="button" class="count-btn count-minus" onClick={e => {
-                          const div = (e.target as HTMLElement).closest(".count-editor")!;
-                          const input = div.querySelector("input")!;
-                          const sid = Number(div.getAttribute("data-shelf-id"));
-                          const v = Math.max(0, (parseInt(input.value, 10) || 0) - 1);
-                          input.value = String(v);
-                          updateCount(sid, v);
-                        }}>{count === 1 ? "🗑" : "−"}</button>
-                        <input
-                          type="number"
-                          min="0" max="9999"
-                          value={count}
-                          class="count-input"
-                          onChange={e => {
-                            const input = e.target as HTMLInputElement;
-                            const div = input.closest(".count-editor")!;
-                            const sid = Number(div.getAttribute("data-shelf-id"));
-                            const v = Math.max(0, Math.min(9999, parseInt(input.value, 10) || 0));
-                            input.value = String(v);
-                            updateCount(sid, v);
-                          }}
-                        />
-                        <button type="button" class="count-btn count-plus" onClick={e => {
-                          const div = (e.target as HTMLElement).closest(".count-editor")!;
-                          const input = div.querySelector("input")!;
-                          const sid = Number(div.getAttribute("data-shelf-id"));
-                          const v = Math.min(9999, (parseInt(input.value, 10) || 0) + 1);
-                          input.value = String(v);
-                          updateCount(sid, v);
-                        }}>+</button>
-                      </div>
-                    </td>
-                    <td class="cell-sm" style="position:relative">
-                      <button type="button" class="outline kebab-btn" onClick={e2 => { e2.stopPropagation(); toggleKebab(rowKey); }}>⋮</button>
-                      <Show when={openKebab() === rowKey}>
-                        <div class="kebab-menu">
-                          <div class="kebab-item" onMouseDown={() => { setTimeout(() => { setOpenKebab(0); a.setEditingItem(item); }, 0); }}>Edit</div>
-                          <div class="kebab-item" onMouseDown={() => { setTimeout(() => { setOpenKebab(0); setMoveState({ item, shelfId: props.shelf.id, count }); }, 0); }}>Move</div>
-                          <Show when={!oos}><div class="kebab-item danger" onMouseDown={() => { setTimeout(() => { setOpenKebab(0); a.handleHardDelete(item); }, 0); }}>Delete</div></Show>
-                          <Show when={oos}><div class="kebab-item" onMouseDown={() => { setTimeout(() => { setOpenKebab(0); a.handleRestore(item); }, 0); }}>Restore</div></Show>
-                        </div>
-                      </Show>
-                    </td>
-                  </tr>
-                );
-              }}</For>
-            </tbody>
-          </table>
-          </Show>
-        </Show>
-      </div>
-    );
-  };
 
   // Shelf drag end: solid-dnd reports the dragged and dropped item ids.
   // The array order IS the display order, so map both ids back to indexes.
@@ -344,9 +371,35 @@ export default function ItemTable() {
         <DragDropProvider onDragEnd={handleShelfDragEnd}>
           <DragDropSensors>
             <SortableProvider ids={vs().map((s) => s.id)}>
-              <For each={vs()}>
-                {shelf => <ShelfSection shelf={shelf} />}
-              </For>
+              {vs().map((shelf: Shelf) => {
+                const sm = smap();
+                const si = getItems(shelf.id, sm);
+                const visible = si.filter(x => showOutOfStock() || x.count > 0);
+                return (
+                  <ShelfSection
+                    shelf={shelf}
+                    rows={si}
+                    visible={visible}
+                    collapsed={collapsed().has(shelf.id)}
+                    reorderEnabled={selShelf() === null}
+                    renaming={renameId() === shelf.id}
+                    renameValue={renameVal()}
+                    openKebab={openKebab()}
+                    onToggle={() => toggle(shelf.id)}
+                    onRenameValue={setRenameVal}
+                    onStartRename={() => { setRenameId(shelf.id); setRenameVal(shelf.name); }}
+                    onCancelRename={() => setRenameId(null)}
+                    onSubmitRename={() => renameShelf(shelf.id)}
+                    onDeleteShelf={() => delShelf(shelf.id)}
+                    onToggleKebab={toggleKebab}
+                    onEdit={(item) => { setOpenKebab(0); a.setEditingItem(item); }}
+                    onMove={(item, shelfId, count) => { setOpenKebab(0); setMoveState({ item, shelfId, count }); }}
+                    onHardDelete={(item) => { setOpenKebab(0); a.handleHardDelete(item); }}
+                    onRestore={(item) => { setOpenKebab(0); a.handleRestore(item); }}
+                    onUpdateCount={updateCount}
+                  />
+                );
+              })}
             </SortableProvider>
           </DragDropSensors>
         </DragDropProvider>
