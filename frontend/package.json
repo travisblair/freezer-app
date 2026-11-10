@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@picocss/pico": "2.0.6",
+    "@thisbeyond/solid-dnd": "^0.7.5",
     "html5-qrcode": "2.3.8",
     "solid-js": "1.9.3"
   },

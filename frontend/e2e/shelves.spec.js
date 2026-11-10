@@ -61,13 +61,75 @@ test.describe("Shelf Management", () => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
 
-    // Shelf 1 should have no trash button
+    // Shelf 1 should have no trash button. The drag grip is not a
+    // destructive action, so exclude it from the count.
     const shelf1Header = page.locator(".shelf-header").filter({ hasText: "Shelf 1" });
     await expect(shelf1Header).toBeVisible();
-    const buttons = shelf1Header.locator("button");
+    const buttons = shelf1Header.locator("button:not(.shelf-grip)");
     const count = await buttons.count();
     // Only pencil button (no trash) for shelf 1
     expect(count).toBe(1);
+  });
+
+  test("reorders shelves by dragging a grip", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    await authenticate(page);
+
+    // The fixture seeds a single shelf; add a second one to reorder against.
+    await page.getByPlaceholder("New shelf name...").fill("Door Shelf");
+    await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    const sections = page.locator(".shelf-section");
+    await expect(sections).toHaveCount(2);
+
+    // Server truth before the drag — the mock echoes these objects back in
+    // whatever order the client posts.
+    const shelvesBefore = await page.evaluate(() =>
+      fetch("/api/shelves?listId=1").then((r) => r.json()),
+    );
+    const byId = new Map(shelvesBefore.map((s) => [s.id, s]));
+
+    let reorderBody = null;
+    // Anchored (negative lookbehind + $): a double-prefixed
+    // /api/api/shelves/reorder must NOT be swallowed mid-string by this
+    // mock — it must fall through so the spec fails loudly instead.
+    await page.route(/(?<!\/api)\/api\/shelves\/reorder$/, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      reorderBody = route.request().postDataJSON();
+      const reordered = reorderBody.shelfIds.map((id) => byId.get(id)).filter(Boolean);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(reordered),
+      });
+    });
+
+    // Initial display order is the API order: Shelf 1, then Door Shelf.
+    await expect(sections.first().locator(".shelf-header")).toContainText("Shelf 1");
+    await expect(sections.nth(1).locator(".shelf-header")).toContainText("Door Shelf");
+
+    const grip = sections.first().locator(".shelf-grip");
+    await grip.scrollIntoViewIfNeeded();
+    const gripBox = await grip.boundingBox();
+    const targetBox = await sections.nth(1).boundingBox();
+    const start = { x: gripBox.x + gripBox.width / 2, y: gripBox.y + gripBox.height / 2 };
+    const end = { x: targetBox.x + targetBox.width / 2, y: targetBox.y + targetBox.height - 4 };
+
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    // First move clears the sensor's 10px activation threshold, then land on
+    // the second shelf — stepped so pointermove drives collision updates.
+    await page.mouse.move(start.x, start.y + 20, { steps: 4 });
+    await page.mouse.move(end.x, end.y, { steps: 12 });
+    await page.mouse.up();
+
+    // (a) rendered order swapped
+    await expect(sections.first().locator(".shelf-header")).toContainText("Door Shelf");
+    await expect(sections.nth(1).locator(".shelf-header")).toContainText("Shelf 1");
+
+    // (b) the persisted order is the exact permutation the backend expects
+    await expect.poll(() => reorderBody).not.toBeNull();
+    expect(reorderBody.listId).toBe(1);
+    expect(reorderBody.shelfIds).toEqual([shelvesBefore[1].id, shelvesBefore[0].id]);
   });
 
   test.fixme("shelf filter dropdown works", async ({ page }) => {
