@@ -36,7 +36,12 @@ async function request<T = unknown>(path: string, options: RequestInit = {}): Pr
       },
     });
     trackOffline(true);
-  } catch {
+  } catch (err) {
+    // A caller-aborted request is not a network failure — do NOT count it
+    // toward the offline threshold (aborting is normal when a newer count
+    // tap supersedes an in-flight PATCH). Preserve the AbortError so the
+    // caller can tell "superseded" apart from a real failure.
+    if ((err as Error)?.name === "AbortError") throw err;
     trackOffline(false);
     throw new Error("Network error");
   }
@@ -192,10 +197,15 @@ export const api = {
     });
   },
 
-  setShelfCount(shelfId: number, count: number): Promise<{ id: number; count: number }> {
+  /** `signal` lets a newer count tap abort this PATCH's response. It does
+   *  NOT un-send the request: if the PATCH already reached the server, the
+   *  server still applies it — last write wins, so the surviving tap's value
+   *  is what persists. */
+  setShelfCount(shelfId: number, count: number, signal?: AbortSignal): Promise<{ id: number; count: number }> {
     return request<{ id: number; count: number }>(`/item-shelf/${shelfId}`, {
       method: "PATCH",
       body: JSON.stringify({ count }),
+      ...(signal ? { signal } : {}),
     });
   },
 

@@ -195,7 +195,7 @@ function ShelfSection(props: ShelfSectionProps) {
 }
 
 export default function ItemTable() {
-  const { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, reorderShelf } = useItemSearch();
+  const { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, invalidateLoads, reorderShelf } = useItemSearch();
   const a = useItemActions();
 
   const [selShelf, setSelShelf] = createSignal<number | null>(null);
@@ -289,10 +289,27 @@ export default function ItemTable() {
   // same-row edits coalesce. The old single shared timer silently dropped
   // every pending edit except the last one (counts reverting after reload).
   // `rowId` is the ItemShelf row id (data-shelf-id), not the shelf id.
+  //
+  // Each dispatched PATCH owns an AbortController keyed by row. A newer tap
+  // on the same row aborts the superseded PATCH's RESPONSE (see updateCount):
+  // the old reply must not trigger a reconcile reload that lands a stale
+  // count over the newer optimistic one. Aborting does NOT un-send the
+  // request — if the superseded PATCH already reached the server, the server
+  // applies it; last write still wins, so the surviving tap's value is the
+  // one that persists.
+  const countControllers = new Map<number, AbortController>();
+
   const countDebouncer = createPerKeyDebouncer((rowId: number, value: number) => {
-    api.setShelfCount(rowId, value)
+    const ctrl = new AbortController();
+    countControllers.set(rowId, ctrl);
+    api.setShelfCount(rowId, value, ctrl.signal)
       .then(() => loadItems())
-      .catch(() => {
+      .catch((err) => {
+        // A superseded tap aborted this PATCH: stay silent — no error flash
+        // and no reload. The abort may surface either as a real AbortError
+        // or as an api-layer rejection, so the controller signal is the
+        // source of truth (request() also preserves the AbortError now).
+        if (ctrl.signal.aborted || (err as Error).name === "AbortError") return;
         flashStatus("Failed to update count");
         // Reconcile the optimistic patch with the server — the row may no
         // longer exist (e.g. a 1→0 delete followed by a + inside the
@@ -300,9 +317,19 @@ export default function ItemTable() {
         loadItems();
       });
   }, 400);
-  onCleanup(() => countDebouncer.cancelAll());
+  onCleanup(() => {
+    countDebouncer.cancelAll();
+    for (const ctrl of countControllers.values()) ctrl.abort();
+    countControllers.clear();
+  });
 
   function updateCount(rowId: number, value: number) {
+    // Supersede anything already in flight for this row BEFORE applying the
+    // new optimistic value: abort the old PATCH's response so its reload
+    // cannot overwrite this tap, and invalidate in-flight loads so a reload
+    // that started earlier cannot land a stale count (the bounce).
+    countControllers.get(rowId)?.abort();
+    invalidateLoads();
     // Optimistic patch: update the store immediately so the count cell and
     // totals never lag the input while the PATCH is debounced in flight.
     // A zero value is kept in place — the silent reload reconciles with

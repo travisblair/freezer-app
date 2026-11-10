@@ -20,6 +20,8 @@ export interface ItemSearchControls {
   handleSearchInput: (e: InputEvent) => void;
   clearSearch: () => void;
   loadItems: (opts?: { silent?: boolean }) => Promise<void>;
+  /** Discard every in-flight load: their responses are dropped on arrival. */
+  invalidateLoads: () => void;
   reorderShelf: (fromIndex: number, toIndex: number) => void;
 }
 
@@ -142,6 +144,14 @@ export function useItemSearch(): ItemSearchControls {
     }
   }
 
+  function invalidateLoads() {
+    // Bumping the sequence is enough: the guard in loadItems drops every
+    // response whose seq is no longer current, so a reload started by a
+    // superseded PATCH can never overwrite a newer optimistic count (or a
+    // newer server read) with stale data. No fetch abort is needed for reads.
+    loadSeq++;
+  }
+
   // Reload whenever filters change or itemsVersion is bumped. Only the
   // first run owns the loading spinner; later runs are silent refreshes.
   let firstLoad = true;
@@ -162,5 +172,5 @@ export function useItemSearch(): ItemSearchControls {
     if (debounceTimer) clearTimeout(debounceTimer);
   });
 
-  return { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, reorderShelf };
+  return { loading, shelves, lists, allShelves, handleSearchInput, clearSearch, loadItems, invalidateLoads, reorderShelf };
 }
