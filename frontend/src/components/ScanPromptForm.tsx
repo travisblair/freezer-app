@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, For } from "solid-js";
 import type { Shelf } from "../types";
 
 interface Props {
@@ -46,9 +46,9 @@ export default function ScanPromptForm(props: Props) {
           value={props.selectedShelfId}
           onChange={(e) => props.onShelfChange(Number((e.target as HTMLSelectElement).value))}
         >
-          {props.shelves.map((s) => (
+          <For each={props.shelves}>{(s) => (
             <option value={s.id}>{s.name}</option>
-          ))}
+          )}</For>
         </select>
       </label>
       <label>
@@ -62,7 +62,7 @@ export default function ScanPromptForm(props: Props) {
         />
       </label>
       <button type="submit">Add</button>
-      <button type="button" class="secondary" onClick={props.onCancel}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
     </form>

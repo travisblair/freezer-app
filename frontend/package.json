@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "lint": "eslint ."
   },
   "dependencies": {
     "@picocss/pico": "2.0.6",
@@ -20,8 +21,11 @@
   "devDependencies": {
     "@playwright/test": "1.60.0",
     "@solidjs/testing-library": "^0.8.10",
+    "eslint": "^9.39.5",
+    "eslint-plugin-solid": "^0.20.1",
     "jsdom": "^29.1.1",
     "typescript": "6.0.3",
+    "typescript-eslint": "^8.75.0",
     "vite": "^6.0.7",
     "vite-plugin-solid": "2.11.0",
     "vitest": "^4.1.8"

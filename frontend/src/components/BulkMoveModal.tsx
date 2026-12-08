@@ -29,6 +29,7 @@ export default function BulkMoveModal(props: Props) {
   const initTarget = () => targetShelves()[0]?.id ?? 1;
   const [moveTarget, setMoveTarget] = createSignal(initTarget());
   const [quantities, setQuantities] = createSignal<Record<number, number>>(
+    // eslint-disable-next-line solid/reactivity -- one-time seed of the editable qty inputs; user edits own this state after mount
     Object.fromEntries(props.items.map((i) => [i.itemId, i.count]))
   );
   const [moving, setMoving] = createSignal(false);
@@ -60,7 +61,7 @@ export default function BulkMoveModal(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
       <button type="button" onClick={doMove} aria-busy={moving()}>
@@ -96,29 +97,29 @@ export default function BulkMoveModal(props: Props) {
                 listMap.set(key, { name: ln?.name || `List ${key}`, shelves: [] });
               listMap.get(key)!.shelves.push(s);
             }
-            return [...listMap.entries()].map(([listId, g]) => (
+            return [...listMap.entries()].map(([, g]) => (
               <optgroup label={g.name}>
-                {g.shelves.map((s) => (
+                <For each={g.shelves}>{(s) => (
                   <option value={String(s.id)}>{s.name}</option>
-                ))}
+                )}</For>
               </optgroup>
             ));
           })()}
         </select>
       </label>
 
-      <div style="margin-top:1rem">
+      <div style={{"margin-top":"1rem"}}>
         <For each={props.items}>
           {(data) => (
-            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-              <span style="flex:1">
+            <div style={{"display":"flex","align-items":"center","gap":"8px","margin-bottom":"8px"}}>
+              <span style={{"flex":"1"}}>
                 <strong>{data.name}</strong>
                 <br />
                 <small>
                   From {data.sourceShelfName} ({data.count} available)
                 </small>
               </span>
-              <label style="margin:0;display:flex;align-items:center;gap:4px">
+              <label style={{"margin":"0","display":"flex","align-items":"center","gap":"4px"}}>
                 Qty
                 <input
                   type="number"
@@ -131,7 +132,7 @@ export default function BulkMoveModal(props: Props) {
                       parseInt((e.target as HTMLInputElement).value, 10) || 1
                     )
                   }
-                  style="width:5rem"
+                  style={{"width":"5rem"}}
                 />
               </label>
             </div>

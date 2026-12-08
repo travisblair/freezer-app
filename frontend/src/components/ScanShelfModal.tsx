@@ -1,4 +1,4 @@
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createSignal, For } from "solid-js";
 import type { Item, Shelf } from "../types";
 import BaseModal from "./BaseModal";
 import { MAX_QUANTITY } from "../constants";
@@ -71,7 +71,7 @@ export default function ScanShelfModal(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel} disabled={busy()}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()} disabled={busy()}>
         Cancel
       </button>
       <button
@@ -107,9 +107,9 @@ export default function ScanShelfModal(props: Props) {
             }
           }}
         >
-          {shelfOptions().map((s) => (
+          <For each={shelfOptions()}>{(s) => (
             <option value={String(s.id)}>{s.name}</option>
-          ))}
+          )}</For>
         </select>
       </label>
 

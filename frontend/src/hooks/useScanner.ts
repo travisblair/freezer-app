@@ -7,7 +7,6 @@ import {
   SCANNER_DUPLICATE_COOLDOWN_MS,
   SCANNER_PROCESSING_TIMEOUT_MS,
   FEEDBACK_DISPLAY_MS,
-  MAX_QUANTITY,
 } from "../constants";
 
 interface Feedback {
@@ -222,7 +221,7 @@ export function useScanner(): ScannerControls {
     // Step 1: link the barcode
     try {
       await api.linkBarcode(itemId, bc!);
-    } catch (err) {
+    } catch {
       setFeedback({ type: "error" });
       clearFeedbackLater();
       return;
@@ -304,7 +303,7 @@ export function useScanner(): ScannerControls {
       setFeedback({ type: "success" });
       clearFeedbackLater();
       setExpanded(false);
-    } catch (err) {
+    } catch {
       setFeedback({ type: "error" });
       clearFeedbackLater();
     }

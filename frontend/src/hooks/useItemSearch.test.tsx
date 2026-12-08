@@ -20,6 +20,7 @@ vi.mock("../api", () => ({
 // Test wrapper — renders nothing, exposes the hook controls
 function TestHarness(props: { onHook: (c: ItemSearchControls) => void }) {
   const controls = useItemSearch();
+  // eslint-disable-next-line solid/reactivity -- test harness hands the hook controls back once; there is no reactive read to track
   props.onHook(controls);
   return <div data-testid="harness" />;
 }

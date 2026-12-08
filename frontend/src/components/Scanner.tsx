@@ -1,3 +1,4 @@
+import { For } from "solid-js";
 import { useScanner } from "../hooks/useScanner";
 import { resolveScanShelf } from "../helpers";
 import { MAX_QUANTITY } from "../constants";
@@ -72,15 +73,15 @@ export default function Scanner() {
 
           {/* Shelf select — appears after scanning, full width */}
           {sc.prompt() && (
-            <label class="mb-h" style="display:block">
+            <label class="mb-h" style={{"display":"block"}}>
               Shelf
               <select
                 value={sc.selectedShelfId()}
                 onChange={(e) => sc.setSelectedShelfId(Number((e.target as HTMLSelectElement).value))}
               >
-                {sc.shelves().map((s) => (
+                <For each={sc.shelves()}>{(s) => (
                   <option value={s.id}>{s.name}</option>
-                ))}
+                )}</For>
               </select>
             </label>
           )}

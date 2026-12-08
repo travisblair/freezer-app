@@ -1,6 +1,6 @@
 import "@picocss/pico";
 import "./app.css";
-import { createEffect, createSignal, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, on, onCleanup, onMount, Show, For } from "solid-js";
 import { offline, needsAuth, setNeedsAuth, currentListId, setCurrentListId, currentListName, lists, setLists, clearSelection, statusMessage, flashStatus } from "./store";
 import { api } from "./api";
 import OfflineBanner from "./components/OfflineBanner";
@@ -34,7 +34,7 @@ export default function App() {
           setNeedsAuth(false);
         }
         return;
-      } catch (_) {
+      } catch {
         if (attempt < 3) {
           await new Promise((resolve) => setTimeout(resolve, 2000));
         } else {
@@ -77,8 +77,29 @@ export default function App() {
       clearSelection(); // stale cross-list selection would act on dead ids
       const fresh = await api.getLists();
       setLists(fresh);
-    } catch (_) { flashStatus("Failed to delete list"); }
+    } catch { flashStatus("Failed to delete list"); }
     setDeletingList(false);
+  }
+
+  // Kept out of JSX: solid/reactivity forbids async functions in a tracked
+  // scope, and the await-continuation here owns its own state writes.
+  async function saveListName(name: string) {
+    try {
+      await api.updateList(currentListId(), name);
+      const fresh = await api.getLists();
+      setLists(fresh);
+      setRenameOpen(false);
+    } catch { flashStatus("Failed to rename list"); }
+  }
+
+  async function createListNamed(name: string) {
+    try {
+      const created = await api.createList(name) as { id: number; name: string };
+      const fresh = await api.getLists();
+      setLists(fresh);
+      setCurrentListId(created.id);
+      setNewListOpen(false);
+    } catch { flashStatus("Failed to create list"); }
   }
 
   // ── Notifications ──────────────────────────────────────────────────
@@ -90,7 +111,7 @@ export default function App() {
         const logs = await api.getNotifications(lastRead);
         setNotificationLogs(logs);
         setUnreadCount(logs.length);
-      } catch (_) { /* silent — notifications are non-critical */ }
+      } catch { /* silent — notifications are non-critical */ }
     }
   }
 
@@ -134,7 +155,7 @@ export default function App() {
                   setCurrentListId(Number(e.target.value));
                   clearSelection();
                 }}>
-                  {lists().map(l => <option value={String(l.id)} selected={l.id === currentListId()}>{l.name}</option>)}
+                  <For each={lists()}>{l => <option value={String(l.id)} selected={l.id === currentListId()}>{l.name}</option>}</For>
                 </select>
               }>
               <h1 class="no-mb">{currentListName()}</h1>
@@ -152,14 +173,7 @@ export default function App() {
           <PromptModal
             title="Edit list name"
             initialValue={currentListName()}
-            onSave={async (name) => {
-              try {
-                await api.updateList(currentListId(), name);
-                const fresh = await api.getLists();
-                setLists(fresh);
-                setRenameOpen(false);
-              } catch (_) { flashStatus("Failed to rename list"); }
-            }}
+            onSave={saveListName}
             onCancel={() => setRenameOpen(false)}
           />
         </Show>
@@ -169,15 +183,7 @@ export default function App() {
             title="Add a new list"
             placeholder="List name"
             saveLabel="Create"
-            onSave={async (name) => {
-              try {
-                const created = await api.createList(name) as { id: number; name: string };
-                const fresh = await api.getLists();
-                setLists(fresh);
-                setCurrentListId(created.id);
-                setNewListOpen(false);
-              } catch (_) { flashStatus("Failed to create list"); }
-            }}
+            onSave={createListNamed}
             onCancel={() => setNewListOpen(false)}
           />
         </Show>

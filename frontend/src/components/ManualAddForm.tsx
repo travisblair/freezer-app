@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show, For } from "solid-js";
 import { api } from "../api";
 import { bumpItemsVersion, flashStatus } from "../store";
 import type { Item, Shelf, StatusFeedback, DuplicateOfferData } from "../types";
@@ -45,7 +45,7 @@ export default function ManualAddForm(props: { listId: number }) {
       // A selection pointing at a shelf outside this list must not be
       // submitted — fall back to the first shelf of the fresh set.
       if (!data.some((s) => s.id === shelfId())) setShelfId(data[0]?.id ?? 1);
-    } catch (_) { flashStatus("Failed to load shelves"); }
+    } catch { flashStatus("Failed to load shelves"); }
   }
 
   function handleToggle() {
@@ -203,7 +203,7 @@ export default function ManualAddForm(props: { listId: number }) {
 
         <form onSubmit={handleSubmit} class="manual-add-form">
           <div class="manual-add-name" onFocusOut={handleNameFocusOut}>
-            <label class="no-mb" style="flex-basis:100%">
+            <label class="no-mb" style={{"flex-basis":"100%"}}>
               Name *
               <Show
                 when={restockItem()}
@@ -239,7 +239,7 @@ export default function ManualAddForm(props: { listId: number }) {
                   when={results().length > 0}
                   fallback={<p class="center-text">No items found for "{name()}"</p>}
                 >
-                  {results().map((item) => (
+                  <For each={results()}>{(item) => (
                     <button
                       type="button"
                       class="link-barcode-item"
@@ -253,25 +253,25 @@ export default function ManualAddForm(props: { listId: number }) {
                         ({totalCount(item) > 0 ? `${totalCount(item)} in stock` : "out of stock"})
                       </small>
                     </button>
-                  ))}
+                  )}</For>
                 </Show>
               </div>
             </Show>
           </div>
-          <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;max-width:120px">
+          <label class="no-mb" style={{"display":"flex","flex-direction":"column","align-items":"flex-start","gap":"0","max-width":"120px"}}>
             Shelf
             <select
               value={String(shelfId())}
               onChange={(e) => setShelfId(Number((e.target as HTMLSelectElement).value))}
               class="no-mb"
             >
-              {shelves().map((s) => (
+              <For each={shelves()}>{(s) => (
                 <option value={String(s.id)}>{s.name}</option>
-              ))}
+              )}</For>
             </select>
           </label>
-          <div style="display:flex;gap:0.5rem;flex:1">
-            <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;flex:1">
+          <div style={{"display":"flex","gap":"0.5rem","flex":"1"}}>
+            <label class="no-mb" style={{"display":"flex","flex-direction":"column","align-items":"flex-start","gap":"0","flex":"1"}}>
               Qty
               <input
                 type="number"
@@ -280,11 +280,11 @@ export default function ManualAddForm(props: { listId: number }) {
                 value={quantity()}
                 onInput={(e) => setQuantity(parseInt((e.target as HTMLInputElement).value, 10) || 1)}
                 class="no-mb"
-                style="width:100%"
+                style={{"width":"100%"}}
               />
             </label>
             <Show when={!restockItem()}>
-              <label class="no-mb" style="display:flex;flex-direction:column;align-items:flex-start;gap:0;flex:1">
+              <label class="no-mb" style={{"display":"flex","flex-direction":"column","align-items":"flex-start","gap":"0","flex":"1"}}>
                 Barcode
                 <input
                   type="text"

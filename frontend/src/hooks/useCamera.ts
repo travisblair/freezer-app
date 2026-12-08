@@ -63,7 +63,7 @@ export function useCamera(onScan: ((decodedText: string) => void) | null): Camer
   async function stopCamera() {
     startGen++; // invalidate any in-flight start
     if (scanner) {
-      try { await scanner.stop(); } catch (_) { /* ignore */ }
+      try { await scanner.stop(); } catch { /* ignore */ }
       scanner = null;
     }
     setScanning(false);

@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { setupApiMocks, cloneItems, authenticate } from "./fixtures/mock-data.js";
-import { openKebab, clickKebabItem } from "./fixtures/kebab-helpers.js";
+import { clickKebabItem } from "./fixtures/kebab-helpers.js";
 
 function itemRow(page, name) {
   return page.getByRole("row", { name: new RegExp(name) });

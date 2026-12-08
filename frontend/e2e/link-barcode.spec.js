@@ -27,7 +27,7 @@ test.describe("Shelf Preservation — Scan/Link", () => {
 
     // Intercept scan to capture shelfId
     let capturedShelfId = null;
-    await page.route("**/api/item/scan", async (route, request) => {
+    await page.route("**/api/item/scan", async (route) => {
       const body = route.request().postDataJSON();
       capturedShelfId = body.shelfId;
       await route.fallback();
@@ -69,10 +69,7 @@ test.describe("Shelf Preservation — Scan/Link", () => {
     });
 
     // Intercept scan
-    let capturedShelfId = null;
     await page.route("**/api/item/scan", async (route) => {
-      const body = route.request().postDataJSON();
-      capturedShelfId = body.shelfId;
       await route.fulfill({
         status: 200,
         contentType: "application/json",
