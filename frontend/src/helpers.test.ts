@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { totalCount, getFirstShelfId, resolveScanShelf, createPerKeyDebouncer } from "./helpers";
+import { totalCount, getFirstShelfId, resolveScanShelf, createDebounce, createPerKeyDebouncer } from "./helpers";
 import type { Item, Shelf } from "./types";
 
 describe("totalCount", () => {
@@ -157,6 +157,57 @@ describe("resolveScanShelf", () => {
     const order: Shelf[] = [{ id: 3, name: "Top", listId: 1 }];
     const item: Item = { id: 9, name: "Peas", lastShelfId: 3 };
     expect(resolveScanShelf(item, order)).toBe(3);
+  });
+});
+
+describe("createDebounce", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("runs the scheduled call only after the delay", () => {
+    const calls: string[] = [];
+    const d = createDebounce(300);
+
+    d.schedule(() => calls.push("first"));
+    vi.advanceTimersByTime(299);
+    expect(calls).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(calls).toEqual(["first"]);
+  });
+
+  it("replaces a pending call — only the latest closure runs", () => {
+    const calls: string[] = [];
+    const d = createDebounce(300);
+
+    d.schedule(() => calls.push("stale"));
+    vi.advanceTimersByTime(100);
+    d.schedule(() => calls.push("fresh"));
+    vi.advanceTimersByTime(300);
+
+    expect(calls).toEqual(["fresh"]);
+  });
+
+  it("cancel drops the pending call", () => {
+    const calls: string[] = [];
+    const d = createDebounce(300);
+
+    d.schedule(() => calls.push("dropped"));
+    d.cancel();
+    vi.advanceTimersByTime(300);
+
+    expect(calls).toEqual([]);
+  });
+
+  it("accepts a new call after one has fired", () => {
+    const calls: string[] = [];
+    const d = createDebounce(300);
+
+    d.schedule(() => calls.push("first"));
+    vi.advanceTimersByTime(300);
+    d.schedule(() => calls.push("second"));
+    vi.advanceTimersByTime(300);
+
+    expect(calls).toEqual(["first", "second"]);
   });
 });
 

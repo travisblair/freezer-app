@@ -71,7 +71,10 @@ export function useCamera(onScan: ((decodedText: string) => void) | null): Camer
 
   function cleanup() {
     startGen++;
-    if (scanner) scanner.stop().catch(() => {});
+    if (scanner) scanner.stop().catch(() => {
+      // Best-effort cleanup on unmount: the component is being torn down and
+      // the scanner is discarded, so a stop() failure has nowhere to surface.
+    });
   }
 
   return { scanning, starting, cameraError, startCamera, stopCamera, cleanup };

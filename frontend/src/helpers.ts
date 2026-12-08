@@ -57,6 +57,38 @@ export interface PerKeyDebouncer<K, A extends unknown[]> {
   cancelAll: () => void;
 }
 
+export interface Debouncer {
+  /** Replace any pending call with `fn`, to run after the delay. */
+  schedule: (fn: () => void) => void;
+  /** Drop the pending call, if any (input cleared, component unmount). */
+  cancel: () => void;
+}
+
+/**
+ * Single-timer debounce — the shape the search boxes hand-rolled (see
+ * src/hooks/useItemSearch.ts): schedule() replaces whatever call was
+ * pending, cancel() drops it. The LAST scheduled closure wins, so a caller
+ * can capture a request id in it and stale-check the result when it lands.
+ */
+export function createDebounce(delayMs: number): Debouncer {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    schedule(fn: () => void) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn();
+      }, delayMs);
+    },
+    cancel() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 /**
  * Per-key debounce. Unlike a single shared timer, rapid edits across
  * DIFFERENT keys are independent — a single timer silently drops every

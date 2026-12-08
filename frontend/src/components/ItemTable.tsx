@@ -177,9 +177,13 @@ function ShelfSection(props: ShelfSectionProps) {
                     <button type="button" class="outline kebab-btn" onClick={e2 => { e2.stopPropagation(); props.onToggleKebab(rowKey); }}>⋮</button>
                     <Show when={props.openKebab === rowKey}>
                       <div class="kebab-menu">
+                        {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
                         <div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onEdit(item), 0); }}>Edit</div>
+                        {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
                         <div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onMove(item, props.shelf.id, count), 0); }}>Move</div>
+                        {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
                         <Show when={!oos}><div class="kebab-item danger" onMouseDown={() => { setTimeout(() => props.onHardDelete(item), 0); }}>Delete</div></Show>
+                        {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
                         <Show when={oos}><div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onRestore(item), 0); }}>Restore</div></Show>
                       </div>
                     </Show>
@@ -206,6 +210,7 @@ export default function ItemTable() {
   // list that has no shelf with that id, used to leave vs() empty and the
   // whole inventory blank with no hint. Reset the filter when its shelf
   // vanishes.
+  // eslint-disable-next-line freezer-local/no-createeffect-in-components -- parent decision: keep this stale-filter reset here; it only nulls selShelf when the selected shelf vanishes
   createEffect(() => {
     const sel = selShelf();
     if (sel !== null && !shelves().some((s) => s.id === sel)) {
