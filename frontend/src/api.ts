@@ -48,7 +48,11 @@ async function request<T = unknown>(path: string, options: RequestInit = {}): Pr
 
   // Redirect to auth on 401
   if (res.status === 401) {
-    const body = await res.json().catch(() => ({}));
+    const body = await res.json().catch(() => ({
+      // Degradation plan: a non-JSON 401 body parses to an empty object, so
+      // body.error is undefined and the throw below falls back to
+      // "Unauthorized" — the 401 path still proceeds with the status.
+    }));
     if (body.error === "Unauthorized") {
       window.dispatchEvent(new CustomEvent("freezer:auth-required"));
     }
@@ -59,7 +63,11 @@ async function request<T = unknown>(path: string, options: RequestInit = {}): Pr
   }
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
+    const body = await res.json().catch(() => ({
+      // Degradation plan: a non-JSON body parses to an empty object, so the
+      // message falls back to `HTTP <status>` while the status and any
+      // machine-readable fields (when the body DID parse) still ride along.
+    }));
     throw Object.assign(new Error(body.error || `HTTP ${res.status}`), {
       status: res.status,
       ...body,

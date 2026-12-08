@@ -21,15 +21,15 @@ export default function App() {
 
   onMount(async () => {
     // Bounded boot retry: the old message promised a retry that never
-    // existed (and the raw fetch bypassed the offline tracker). Two
-    // retries with backoff, then an honest failure status.
+    // existed. Two retries with backoff, then an honest failure status.
+    // The check goes through the transport layer, so its failures also
+    // feed the offline tracker.
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const res = await fetch("/api/auth/check", { credentials: "same-origin" });
-        // A reachable 5xx with a JSON body used to parse as "not
-        // authenticated" and end the loop — treat non-OK as retryable.
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const data = await res.json();
+        // request() throws on any non-OK status, so a reachable 5xx with
+        // a JSON body can no longer parse as "not authenticated" and end
+        // the loop — it is retryable like a network failure.
+        const data = await api.authCheck();
         if (data.authenticated) {
           setNeedsAuth(false);
         }

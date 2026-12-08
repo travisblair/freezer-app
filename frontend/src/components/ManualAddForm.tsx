@@ -2,7 +2,7 @@ import { createSignal, onCleanup, Show, For } from "solid-js";
 import { api } from "../api";
 import { bumpItemsVersion, flashStatus } from "../store";
 import type { Item, Shelf, StatusFeedback, DuplicateOfferData } from "../types";
-import { totalCount } from "../helpers";
+import { totalCount, createDebounce } from "../helpers";
 import { LINK_SEARCH_DEBOUNCE_MS } from "../constants";
 import StatusMessage from "./StatusMessage";
 import DuplicateOffer from "./DuplicateOffer";
@@ -23,18 +23,11 @@ export default function ManualAddForm(props: { listId: number }) {
   const [restockItem, setRestockItem] = createSignal<Item | null>(null);
   const [showDropdown, setShowDropdown] = createSignal(false);
 
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  const searchDebounce = createDebounce(LINK_SEARCH_DEBOUNCE_MS);
   // Monotonic request id: a fetch launched by the debounce can still be in
   // flight when the query changes, the box is cleared, or an item is picked
   // — its response must never repopulate the list under a newer state.
   let searchSeq = 0;
-
-  function stopPendingSearch() {
-    if (searchTimer) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
-  }
 
   // Shelves are fetched on every open (not once on mount): the form starts
   // closed, and a mount-time snapshot went stale whenever shelves changed.
@@ -61,7 +54,7 @@ export default function ManualAddForm(props: { listId: number }) {
     const val = (e.target as HTMLInputElement).value;
     setName(val);
     if (restockItem()) return; // never search while restock mode is active
-    stopPendingSearch();
+    searchDebounce.cancel();
     if (!val.trim()) {
       searchSeq++; // invalidate any in-flight fetch
       setResults([]);
@@ -70,7 +63,7 @@ export default function ManualAddForm(props: { listId: number }) {
     }
     setShowDropdown(true);
     const seq = ++searchSeq;
-    searchTimer = setTimeout(async () => {
+    searchDebounce.schedule(async () => {
       try {
         const items = await api.searchItems(val.trim());
         if (seq !== searchSeq) return; // superseded, cleared, or picked
@@ -79,7 +72,7 @@ export default function ManualAddForm(props: { listId: number }) {
         // Silently ignore search errors — user can retry
         if (seq === searchSeq) setResults([]);
       }
-    }, LINK_SEARCH_DEBOUNCE_MS);
+    });
   }
 
   function handleNameKeyDown(e: KeyboardEvent) {
@@ -95,7 +88,7 @@ export default function ManualAddForm(props: { listId: number }) {
   }
 
   function selectForRestock(item: Item) {
-    stopPendingSearch();
+    searchDebounce.cancel();
     searchSeq++; // invalidate any in-flight fetch
     setRestockItem(item);
     setShowDropdown(false);
@@ -107,7 +100,7 @@ export default function ManualAddForm(props: { listId: number }) {
     if (name().trim()) setShowDropdown(true); // re-open with the prior query
   }
 
-  onCleanup(stopPendingSearch);
+  onCleanup(() => searchDebounce.cancel());
 
   async function handleSubmit(e: Event) {
     e.preventDefault();

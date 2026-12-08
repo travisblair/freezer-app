@@ -29,6 +29,7 @@ export default function ScanShelfModal(props: Props) {
   // The scanner loads shelves in parallel with the camera. If a scan lands
   // before that fetch resolves, the default shelf starts from the legacy
   // fallback and must be updated once the position-ordered list arrives.
+  // eslint-disable-next-line freezer-local/no-createeffect-in-components -- parent decision: keep this late-default sync here; it only copies props.defaultShelfId until the user picks a shelf
   createEffect(() => {
     const d = props.defaultShelfId;
     if (!touched()) setShelfId(d);

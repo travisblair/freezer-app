@@ -1,7 +1,7 @@
 import { createSignal, onCleanup, For } from "solid-js";
 import { api } from "../api";
 import type { Item } from "../types";
-import { totalCount } from "../helpers";
+import { totalCount, createDebounce } from "../helpers";
 import BaseModal from "./BaseModal";
 import { LINK_SEARCH_DEBOUNCE_MS } from "../constants";
 
@@ -17,7 +17,7 @@ export default function LinkBarcode(props: Props) {
   const [selectedId, setSelectedId] = createSignal<number | null>(null);
   const [linking, setLinking] = createSignal(false);
 
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  const searchDebounce = createDebounce(LINK_SEARCH_DEBOUNCE_MS);
   // Monotonic request id: a fetch launched by the debounce can still be
   // in flight when the user clears the box or types a new query — its
   // response used to repopulate results under an empty/older search.
@@ -27,14 +27,14 @@ export default function LinkBarcode(props: Props) {
     const target = e.target as HTMLInputElement;
     const val = target.value;
     setQuery(val);
-    if (searchTimer) clearTimeout(searchTimer);
+    searchDebounce.cancel();
     if (!val.trim()) {
       searchSeq++; // invalidate any in-flight fetch
       setResults([]);
       return;
     }
     const seq = ++searchSeq;
-    searchTimer = setTimeout(async () => {
+    searchDebounce.schedule(async () => {
       try {
         const items = await api.searchItems(val.trim());
         if (seq !== searchSeq) return; // superseded or cleared
@@ -43,7 +43,7 @@ export default function LinkBarcode(props: Props) {
         // Silently ignore search errors — user can retry
         if (seq === searchSeq) setResults([]);
       }
-    }, LINK_SEARCH_DEBOUNCE_MS);
+    });
   }
 
   async function handleConfirm() {
@@ -57,9 +57,7 @@ export default function LinkBarcode(props: Props) {
     }
   }
 
-  onCleanup(() => {
-    if (searchTimer) clearTimeout(searchTimer);
-  });
+  onCleanup(() => searchDebounce.cancel());
 
   const footer = (
     <>
