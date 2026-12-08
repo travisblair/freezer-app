@@ -9,8 +9,8 @@ import { createPerKeyDebouncer } from "../helpers";
 import { api } from "../api";
 import {
   items, setItems, searchQuery, showOutOfStock, setShowOutOfStock,
-  selectedIds, selectedSet, toggleSelect, selectAll, clearSelection,
-  currentListId, setCurrentListId, setLists, flashStatus,
+  selectedIds, selectedSet, toggleSelect, clearSelection,
+  currentListId, flashStatus,
 } from "../store";
 import { useItemSearch } from "../hooks/useItemSearch";
 import { useItemActions } from "../hooks/useItemActions";
@@ -85,20 +85,21 @@ interface ShelfSectionProps {
  * never reordered (caught by the e2e drag spec).
  */
 function ShelfSection(props: ShelfSectionProps) {
+  // eslint-disable-next-line solid/reactivity -- shelf id is invariant for the life of this row, and createSortable needs a plain value, not an accessor
   const sortable = createSortable(props.shelf.id);
-  const hidden = props.collapsed;
+  const hidden = () => props.collapsed;
 
   return (
     <div class="shelf-section" ref={sortable.ref} style={maybeTransformStyle(sortable.transform)}>
-      <div class="shelf-header" onMouseDown={props.onToggle}>
-        <span class="shelf-toggle">{hidden ? "\u25b6" : "\u25bc"}</span>
+      <div class="shelf-header" onMouseDown={() => props.onToggle()}>
+        <span class="shelf-toggle">{hidden() ? "\u25b6" : "\u25bc"}</span>
         <span class="shelf-name">
           {props.renaming ? (
             <span>
-              <form onSubmit={e2 => { e2.preventDefault(); props.onSubmitRename(); }} onClick={e2 => e2.stopPropagation()} style="display:inline">
-                <input type="text" value={props.renameValue} onInput={e2 => props.onRenameValue((e2.target as HTMLInputElement).value)} onMouseDown={e2 => e2.stopPropagation()} style="width:100px;display:inline;margin:0" autofocus />
+              <form onSubmit={e2 => { e2.preventDefault(); props.onSubmitRename(); }} onClick={e2 => e2.stopPropagation()} style={{"display":"inline"}}>
+                <input type="text" value={props.renameValue} onInput={e2 => props.onRenameValue((e2.target as HTMLInputElement).value)} onMouseDown={e2 => e2.stopPropagation()} style={{"width":"100px","display":"inline","margin":"0"}} autofocus />
               </form>
-              <button type="button" class="outline small-action" onMouseDown={e2 => e2.stopPropagation()} onClick={e2 => { e2.stopPropagation(); props.onCancelRename(); }} style="margin-left:4px">✕</button>
+              <button type="button" class="outline small-action" onMouseDown={e2 => e2.stopPropagation()} onClick={e2 => { e2.stopPropagation(); props.onCancelRename(); }} style={{"margin-left":"4px"}}>✕</button>
             </span>
           ) : props.shelf.name}
         </span>
@@ -122,7 +123,7 @@ function ShelfSection(props: ShelfSectionProps) {
           </Show>
         </div>
       </div>
-      <Show when={!hidden}>
+      <Show when={!hidden()}>
         <Show when={props.visible.length > 0}
           fallback={<p class="center-text">No items available</p>}>
         <table class="shelf-table">
@@ -172,7 +173,7 @@ function ShelfSection(props: ShelfSectionProps) {
                       }}>+</button>
                     </div>
                   </td>
-                  <td class="cell-sm" style="position:relative">
+                  <td class="cell-sm" style={{"position":"relative"}}>
                     <button type="button" class="outline kebab-btn" onClick={e2 => { e2.stopPropagation(); props.onToggleKebab(rowKey); }}>⋮</button>
                     <Show when={props.openKebab === rowKey}>
                       <div class="kebab-menu">
@@ -254,23 +255,23 @@ export default function ItemTable() {
   }
 
   function toggle(id: number) {
-    setCollapsed(prev => { const s = new Set(prev); s.has(id) ? s.delete(id) : s.add(id); return s; });
+    setCollapsed(prev => { const s = new Set(prev); if (s.has(id)) s.delete(id); else s.add(id); return s; });
   }
 
-  async function reload() { try { await loadItems(); } catch (_) { flashStatus("Failed to reload items"); } }
+  async function reload() { try { await loadItems(); } catch { flashStatus("Failed to reload items"); } }
   async function createShelf(e: Event) {
     e.preventDefault(); const n = newName().trim();
     if (!n) return;
-    try { await api.createShelf(n, currentListId()); setNewName(""); await reload(); } catch (_) { flashStatus("Failed to create shelf"); }
+    try { await api.createShelf(n, currentListId()); setNewName(""); await reload(); } catch { flashStatus("Failed to create shelf"); }
   }
   async function renameShelf(id: number) {
     const n = renameVal().trim();
     if (!n) return;
-    try { await api.updateShelf(id, n); setRenameId(null); await reload(); } catch (_) { flashStatus("Failed to rename shelf"); }
+    try { await api.updateShelf(id, n); setRenameId(null); await reload(); } catch { flashStatus("Failed to rename shelf"); }
   }
   async function delShelf(id: number) {
     if (id === 1) return;
-    try { await api.deleteShelf(id); await reload(); } catch (_) { flashStatus("Failed to delete shelf"); }
+    try { await api.deleteShelf(id); await reload(); } catch { flashStatus("Failed to delete shelf"); }
   }
 
   const vs = () => selShelf() === null ? shelves() : shelves().filter(s => s.id === selShelf());
@@ -346,7 +347,7 @@ export default function ItemTable() {
     <div>
       <div class="grid mb-1">
         <div>
-          <div style="position:relative;display:inline-block;width:100%">
+          <div style={{"position":"relative","display":"inline-block","width":"100%"}}>
             <input type="search" placeholder="Search by name..." value={searchQuery()} onInput={handleSearchInput} class="no-mb" />
             <Show when={searchQuery()}>
               <button
@@ -373,7 +374,7 @@ export default function ItemTable() {
             clearSelection();
           }}>
             <option value="">All Shelves</option>
-            {shelves().map((s: Shelf) => <option value={String(s.id)}>{s.name}</option>)}
+            <For each={shelves()}>{(s: Shelf) => <option value={String(s.id)}>{s.name}</option>}</For>
           </select>
         </div>
       </div>
@@ -398,6 +399,10 @@ export default function ItemTable() {
         <DragDropProvider onDragEnd={handleShelfDragEnd}>
           <DragDropSensors>
             <SortableProvider ids={vs().map((s) => s.id)}>
+              {/* Deliberately .map(), not <For>: For skips child re-runs on items
+                  updates in jsdom, and solid-dnd's lifecycle ownership needs a
+                  stable component identity per shelf (regression fixed in ee8cc65). */}
+              {/* eslint-disable-next-line solid/prefer-for -- see comment above; <For> here regressed solid-dnd shelf-drag lifecycle (ee8cc65) */}
               {vs().map((shelf: Shelf) => {
                 const sm = smap();
                 const si = getItems(shelf.id, sm);

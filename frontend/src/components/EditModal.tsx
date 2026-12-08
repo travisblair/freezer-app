@@ -11,6 +11,7 @@ interface Props {
 }
 
 export default function EditModal(props: Props) {
+  // eslint-disable-next-line solid/reactivity -- initial-value snapshot by design: the input owns the draft after mount
   const [name, setName] = createSignal(props.item.name);
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -36,7 +37,7 @@ export default function EditModal(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
       <button type="submit" form="edit-form" aria-busy={saving()}>

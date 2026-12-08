@@ -21,13 +21,13 @@ export default function DecrementBlockedPrompt(props: PromptProps) {
         seen before and cannot be removed.
       </p>
       <div class="barcode-actions">
-        <button type="button" onClick={props.onCreateNew}>
+        <button type="button" onClick={() => props.onCreateNew()}>
           Switch to Add & create item
         </button>
-        <button type="button" class="outline" onClick={props.onLinkToExisting}>
+        <button type="button" class="outline" onClick={() => props.onLinkToExisting()}>
           Link to existing
         </button>
-        <button type="button" class="secondary outline" onClick={props.onCancel}>
+        <button type="button" class="secondary outline" onClick={() => props.onCancel()}>
           Cancel
         </button>
       </div>

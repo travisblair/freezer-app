@@ -12,13 +12,13 @@ interface Props {
 
 export default function DuplicateOffer(props: Props) {
   const [mode, setMode] = createSignal("increment");
-  const cnt = totalCount(props.existing);
+  const cnt = () => totalCount(props.existing);
 
   return (
     <article class="duplicate-offer">
       <p>
         Barcode <strong>{props.barcode}</strong> already exists as "
-        <em>{props.existing.name}</em>" (count: {cnt}).
+        <em>{props.existing.name}</em>" (count: {cnt()}).
         {props.showModeToggle !== false ? " Increment/Decrement instead?" : ""}
       </p>
       <div class="duplicate-actions">
@@ -35,11 +35,11 @@ export default function DuplicateOffer(props: Props) {
           type="button"
           onClick={() => props.onResolve(mode())}
         >
-          {cnt > 0
+          {cnt() > 0
             ? `Update "${props.existing.name}"`
             : `Restore "${props.existing.name}"`}
         </button>
-        <button type="button" class="secondary" onClick={props.onDismiss}>
+        <button type="button" class="secondary" onClick={() => props.onDismiss()}>
           Cancel
         </button>
       </div>

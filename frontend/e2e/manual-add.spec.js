@@ -1,10 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { setupApiMocks, cloneItems, authenticate } from "./fixtures/mock-data.js";
 
-// Helper: find an item by barcode string (works with both flat strings and objects)
-const findByBarcode = (db, barcode) =>
-  db.find((i) => i.barcodes && i.barcodes.some((b) => (typeof b === "string" ? b : b.barcode) === barcode));
-
 // Out-of-stock items are searchable for restock (zero shelf rows). The shared
 // ITEMS fixture deliberately omits Bacon so other specs' row expectations
 // stay untouched — build the item set per-test instead.

@@ -17,6 +17,7 @@ vi.mock("html5-qrcode", () => ({
 
 function TestHarness(props: { onHook: (c: CameraControls) => void }) {
   const controls = useCamera(null);
+  // eslint-disable-next-line solid/reactivity -- test harness hands the hook controls back once; there is no reactive read to track
   props.onHook(controls);
   return <div data-testid="cam" />;
 }

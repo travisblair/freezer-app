@@ -1,4 +1,4 @@
-import { createSignal, onCleanup } from "solid-js";
+import { createSignal, onCleanup, For } from "solid-js";
 import { api } from "../api";
 import type { Item } from "../types";
 import { totalCount } from "../helpers";
@@ -63,7 +63,7 @@ export default function LinkBarcode(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
       <button
@@ -98,7 +98,7 @@ export default function LinkBarcode(props: Props) {
 
       {results().length > 0 && (
         <div class="link-barcode-results">
-          {results().map((item) => (
+          <For each={results()}>{(item) => (
             <label
               class={`link-barcode-item${selectedId() === item.id ? " selected" : ""}`}
               onClick={() => setSelectedId(item.id)}
@@ -112,7 +112,7 @@ export default function LinkBarcode(props: Props) {
               {item.name}
               <small>({totalCount(item)} in stock)</small>
             </label>
-          ))}
+          )}</For>
         </div>
       )}
 

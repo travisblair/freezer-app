@@ -23,7 +23,7 @@ export default function PromptModal(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel}>Cancel</button>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>Cancel</button>
       <button type="submit" form="prompt-form">{props.saveLabel || "Save"}</button>
     </>
   );

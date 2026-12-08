@@ -123,7 +123,7 @@ export function useItemSearch(): ItemSearchControls {
       setLoading(true);
     }
     try {
-      const [itemData, _] = await Promise.all([
+      const [itemData] = await Promise.all([
         api.getItems(showOutOfStock(), debouncedSearch()),
         Promise.all([loadShelves(), loadLists(), loadAllShelves()]),
       ]);

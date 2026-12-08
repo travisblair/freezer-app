@@ -7,7 +7,7 @@ interface Props {
 
 export default function NotificationsBell(props: Props) {
   return (
-    <button type="button" class="notif-bell" onClick={props.onClick} title="Notifications">
+    <button type="button" class="notif-bell" onClick={() => props.onClick()} title="Notifications">
       🔔
       <Show when={props.count > 0}>
         <span class="notif-badge">

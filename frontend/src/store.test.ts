@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
-  currentListId, setCurrentListId,
+  setCurrentListId,
   currentListName,
-  lists, setLists,
+  setLists,
   selectedIds,
   toggleSelect, selectAll, clearSelection,
 } from "./store";

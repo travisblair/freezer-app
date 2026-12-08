@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, For } from "solid-js";
 import { api } from "../api";
 import type { Item, Shelf, List } from "../types";
 import BaseModal from "./BaseModal";
@@ -20,6 +20,7 @@ export default function MoveModal(props: Props) {
 
   const initTarget = () => otherShelves()[0]?.id ?? 1;
   const [moveTarget, setMoveTarget] = createSignal(initTarget());
+  // eslint-disable-next-line solid/reactivity -- initial-value snapshot by design: the input owns the qty after mount
   const [moveQty, setMoveQty] = createSignal(props.count);
 
   async function doMove() {
@@ -34,7 +35,7 @@ export default function MoveModal(props: Props) {
 
   const footer = (
     <>
-      <button type="button" class="secondary" onClick={props.onCancel}>
+      <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
       <button type="button" onClick={doMove}>
@@ -70,11 +71,11 @@ export default function MoveModal(props: Props) {
                 listMap.set(key, { name: ln?.name || `List ${key}`, shelves: [] });
               listMap.get(key)!.shelves.push(s);
             }
-            return [...listMap.entries()].map(([listId, g]) => (
+            return [...listMap.entries()].map(([, g]) => (
               <optgroup label={g.name}>
-                {g.shelves.map((s) => (
+                <For each={g.shelves}>{(s) => (
                   <option value={String(s.id)}>{s.name}</option>
-                ))}
+                )}</For>
               </optgroup>
             ));
           })()}
@@ -90,7 +91,7 @@ export default function MoveModal(props: Props) {
           onInput={(e) => {
             setMoveQty(parseInt((e.target as HTMLInputElement).value, 10) || 1);
           }}
-          style="width:5rem"
+          style={{"width":"5rem"}}
         />
       </label>
     </BaseModal>
