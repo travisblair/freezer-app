@@ -436,6 +436,24 @@ func handleCreate(db *gorm.DB) http.HandlerFunc {
 			if err := tx.Create(&item).Error; err != nil {
 				return err
 			}
+			// The legacy items.count column persists on upgraded databases
+			// (AutoMigrate never drops it) and carries DEFAULT 1 in
+			// production-schema databases. GORM omits the column on insert
+			// (Item has no Count field), so every new item starts at
+			// count=1; the boot migration's INSERT..SELECT (db.go) then
+			// re-materializes a phantom Shelf 1 row for each out-of-stock
+			// item on every boot — the Aug 2026 regression class. Zeroing
+			// at the insert site is the durable fix; fresh databases have
+			// no such column, so guard on its existence.
+			hasLegacyCount, err := legacyCountColumnExists(tx)
+			if err != nil {
+				return err
+			}
+			if hasLegacyCount {
+				if err := tx.Exec(`UPDATE items SET count = 0 WHERE id = ?`, item.ID).Error; err != nil {
+					return err
+				}
+			}
 
 			is := ItemShelf{ItemID: item.ID, ShelfID: shelfID, Count: body.Quantity}
 			if err := tx.Create(&is).Error; err != nil {

@@ -35,6 +35,20 @@ func orderedShelves() func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }
 }
 
+// legacyCountColumnExists reports whether the dead items.count column is
+// present. AutoMigrate never drops it on upgraded databases; fresh
+// databases are created without it. Any statement that touches the legacy
+// column (the boot migration and handleCreate's insert-site zeroing) must
+// be guarded by this check — an unconditional UPDATE fails with
+// "no such column: count" on fresh databases.
+func legacyCountColumnExists(db *gorm.DB) (bool, error) {
+	var exists bool
+	if err := db.Raw("SELECT COUNT(*) > 0 FROM pragma_table_info('items') WHERE name = 'count'").Scan(&exists).Error; err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 // OpenDB initializes the SQLite database with GORM.
 // Uses pure-Go SQLite (no CGO) for easy ARM64 cross-compilation.
 // DB_PATH, when set, is used as given (relative paths resolve from the
@@ -79,6 +93,12 @@ func OpenDB() *gorm.DB {
 
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Warn),
+		// Translate driver unique-constraint errors into
+		// gorm.ErrDuplicatedKey. The 409 branches in items.go
+		// (handleCreate, handleLinkBarcode) match that sentinel; without
+		// translation a duplicate-barcode race loser carries the raw
+		// SQLite UNIQUE error and returns 500 instead of 409.
+		TranslateError: true,
 	})
 	if err != nil {
 		GetLogger().Fatal("failed to connect to database: %v", err)
@@ -166,10 +186,20 @@ func OpenDB() *gorm.DB {
 
 	// One-time: move existing item counts from the legacy `items.count`
 	// column into ItemShelf rows. GORM AutoMigrate adds columns but never
-	// drops them, so `count` persists. After migrating, the legacy counts
-	// are zeroed ("consumed") — the app never reads or writes items.count
-	// anymore, and zeroing makes this idempotent even when every item is
-	// out of stock.
+	// drops them, so `count` persists on upgraded databases. After
+	// migrating, the legacy counts on EXISTING rows are zeroed
+	// ("consumed") so later boots cannot re-materialize them.
+	//
+	// Zeroing here is NOT idempotent on its own: production-schema
+	// databases define the legacy column with `DEFAULT 1`, and GORM omits
+	// it on INSERT (Item has no Count field), so items created after the
+	// migration start at count=1 again. An item that later goes out of
+	// stock (its ItemShelf row is deleted at count 0) matches the
+	// INSERT..SELECT below on the next boot and reappears as a phantom
+	// Shelf 1 row — the same Aug 2026 phantom-row regression class. The
+	// durable fix is the explicit insert-site zeroing in handleCreate
+	// (items.go), which runs inside the create transaction. Fresh
+	// databases never have this column at all.
 	//
 	// Aug 2026 incident: the old guard (column exists + "no rows") re-ran
 	// this INSERT on EVERY boot, re-materializing stale June/July counts as
@@ -177,8 +207,8 @@ func OpenDB() *gorm.DB {
 	// post-cleanup deploy restart). The NOT IN guard can never be relied
 	// on alone: rows are deleted at count 0, so an out-of-stock item is
 	// always "missing a row" by design.
-	var hasLegacyCount bool
-	if err := db.Raw("SELECT COUNT(*) > 0 FROM pragma_table_info('items') WHERE name = 'count'").Scan(&hasLegacyCount).Error; err != nil {
+	hasLegacyCount, err := legacyCountColumnExists(db)
+	if err != nil {
 		GetLogger().Error("legacy count column check failed: %v", err)
 		hasLegacyCount = false
 	}
@@ -197,9 +227,10 @@ func OpenDB() *gorm.DB {
 			`, shelf1.ID).Error; err != nil {
 				return err
 			}
-			// Consume the legacy counts so later boots can never
-			// re-materialize them. From here on, item_shelves is the only
-			// source of truth.
+			// Consume the legacy counts on existing rows so later boots
+			// can never re-materialize them. New items are zeroed at the
+			// insert site in handleCreate (items.go) because the legacy
+			// column's DEFAULT re-populates them on insert.
 			return tx.Exec(`UPDATE items SET count = 0 WHERE count > 0`).Error
 		}); err != nil {
 			GetLogger().Error("legacy count migration failed (counts preserved for retry): %v", err)

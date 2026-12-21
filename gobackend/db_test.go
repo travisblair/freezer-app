@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -32,7 +38,11 @@ func TestLegacyCountMigrationIsOneTime(t *testing.T) {
 	if err := legacy.AutoMigrate(&Item{}, &ItemBarcode{}, &Shelf{}, &ItemShelf{}, &User{}, &List{}, &ShelfAudit{}, &Session{}, &AuditLog{}); err != nil {
 		t.Fatalf("fixture automigrate: %v", err)
 	}
-	if err := legacy.Exec("ALTER TABLE items ADD COLUMN count integer DEFAULT 0").Error; err != nil {
+	// Production-schema class: the legacy count column carries DEFAULT 1.
+	// The old DEFAULT 0 fixture masked the phantom-row regression for
+	// items created after the first migration (GORM omits the column on
+	// INSERT, so the DEFAULT is what fills count).
+	if err := legacy.Exec("ALTER TABLE items ADD COLUMN count integer DEFAULT 1").Error; err != nil {
 		t.Fatalf("add legacy count column: %v", err)
 	}
 	if err := legacy.Exec("ALTER TABLE items ADD COLUMN deleted integer DEFAULT 0").Error; err != nil {
@@ -109,6 +119,111 @@ func TestLegacyCountMigrationIsOneTime(t *testing.T) {
 	}
 	if len(rows2) != 0 {
 		t.Fatalf("second boot re-created phantom rows: %+v", rows2)
+	}
+}
+
+// TestLegacyCountDefaultDoesNotResurrectNewOutOfStockItems guards the
+// phantom-row regression that survived the "consume count on boot" fix:
+// production-schema databases keep items.count with DEFAULT 1, and GORM
+// omits the column on INSERT (Item has no Count field), so an item created
+// through handleCreate after the first migration silently starts at
+// count=1. When that item later goes out of stock (its ItemShelf row is
+// deleted by design at count 0), the next boot's INSERT..SELECT
+// re-materialized it as a phantom Shelf 1 row. The insert-site zeroing in
+// handleCreate is the durable fix; this test fails without it.
+func TestLegacyCountDefaultDoesNotResurrectNewOutOfStockItems(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "freezer.db")
+
+	prev := os.Getenv("DB_PATH")
+	os.Setenv("DB_PATH", dbPath)
+	defer os.Setenv("DB_PATH", prev)
+
+	// Legacy production-schema fixture: items.count DEFAULT 1.
+	legacy, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open fixture db: %v", err)
+	}
+	if err := legacy.AutoMigrate(&Item{}, &ItemBarcode{}, &Shelf{}, &ItemShelf{}, &User{}, &List{}, &ShelfAudit{}, &Session{}, &AuditLog{}); err != nil {
+		t.Fatalf("fixture automigrate: %v", err)
+	}
+	if err := legacy.Exec("ALTER TABLE items ADD COLUMN count integer DEFAULT 1").Error; err != nil {
+		t.Fatalf("add legacy count column: %v", err)
+	}
+	if err := legacy.Exec("ALTER TABLE items ADD COLUMN deleted integer DEFAULT 0").Error; err != nil {
+		t.Fatalf("add legacy deleted column: %v", err)
+	}
+	lsql, _ := legacy.DB()
+	if err := lsql.Close(); err != nil {
+		t.Fatalf("close fixture: %v", err)
+	}
+
+	// First boot: migration consumes the legacy schema (no legacy items).
+	db := OpenDB()
+
+	// Create an item through the real handler, like the API does.
+	req := httptest.NewRequest(http.MethodPost, "/api/item/create",
+		strings.NewReader(`{"name":"Fresh item","quantity":1,"shelfId":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), userContextKey, AuthUser{UserID: 1, Name: "tester"}))
+	rec := httptest.NewRecorder()
+	handleCreate(db)(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create item: want 201, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created Item
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created item: %v (body=%s)", err, rec.Body.String())
+	}
+	if len(created.Shelves) != 1 {
+		t.Fatalf("created item shelf rows = %d, want 1", len(created.Shelves))
+	}
+
+	// Simulate going out of stock: zero-count ItemShelf rows are deleted
+	// by design, so the item has no item_shelves row at reboot.
+	if err := db.Where("item_id = ?", created.ID).Delete(&ItemShelf{}).Error; err != nil {
+		t.Fatalf("delete item shelf rows: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close first boot db: %v", err)
+	}
+
+	// Second boot re-runs the legacy count migration against the same
+	// legacy schema; a non-zero legacy count would re-materialize a
+	// phantom Shelf 1 row here.
+	db2 := OpenDB()
+	var rows []ItemShelf
+	if err := db2.Where("item_id = ?", created.ID).Find(&rows).Error; err != nil {
+		t.Fatalf("query item shelf rows after second boot: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("second boot re-created phantom rows for new out-of-stock item: %+v", rows)
+	}
+}
+
+// TestOpenDBTranslatesDuplicateKeyErrors pins gorm.Config.TranslateError:
+// the 409 branches in handleCreate/handleLinkBarcode match
+// gorm.ErrDuplicatedKey, which GORM only returns when TranslateError is on.
+// Without it the loser of a duplicate-barcode race carries a raw SQLite
+// UNIQUE error and the client gets 500 instead of 409.
+func TestOpenDBTranslatesDuplicateKeyErrors(t *testing.T) {
+	tmp := t.TempDir()
+	prev := os.Getenv("DB_PATH")
+	os.Setenv("DB_PATH", filepath.Join(tmp, "freezer.db"))
+	defer os.Setenv("DB_PATH", prev)
+
+	db := OpenDB()
+	item := Item{Name: "Duplicate barcode owner"}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatalf("create item: %v", err)
+	}
+	if err := db.Create(&ItemBarcode{ItemID: item.ID, Barcode: "DUP-TRANSLATE"}).Error; err != nil {
+		t.Fatalf("create first barcode: %v", err)
+	}
+	err := db.Create(&ItemBarcode{ItemID: item.ID, Barcode: "DUP-TRANSLATE"}).Error
+	if !errors.Is(err, gorm.ErrDuplicatedKey) {
+		t.Fatalf("duplicate barcode create error = %v, want gorm.ErrDuplicatedKey", err)
 	}
 }
 
