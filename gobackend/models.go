@@ -92,6 +92,17 @@ type ShelfAudit struct {
 	Action    string    `gorm:"not null" json:"action"` // "created", "renamed", "deleted"
 }
 
+// NotificationReadState stores one user's last-read watermark for the
+// notification feed. Server-side per-user state replaces the old
+// browser-localStorage flag, which did not follow the user across devices
+// and was wiped whenever storage was cleared. UserID is unique: one row
+// per user, updated in place via an ON CONFLICT upsert.
+type NotificationReadState struct {
+	ID         uint      `gorm:"primaryKey" json:"-"`
+	UserID     uint      `gorm:"not null;uniqueIndex" json:"-"`
+	LastReadAt time.Time `gorm:"not null" json:"lastRead"`
+}
+
 // AuditLog records every mutation for the notification feed.
 // Who did what, to which entity, when.
 type AuditLog struct {

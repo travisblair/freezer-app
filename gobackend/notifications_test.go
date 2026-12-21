@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -39,8 +41,8 @@ func newNotificationsDB(t *testing.T, migrate bool) *gorm.DB {
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { sqlDB.Close() })
 	if migrate {
-		if err := db.AutoMigrate(&AuditLog{}); err != nil {
-			t.Fatalf("migrate audit_logs: %v", err)
+		if err := db.AutoMigrate(&AuditLog{}, &NotificationReadState{}); err != nil {
+			t.Fatalf("migrate notifications tables: %v", err)
 		}
 	}
 	return db
@@ -249,8 +251,8 @@ func TestNotificationsSinceFilter(t *testing.T) {
 	assertNotificationNames(t, logs, []string{"newest", "newer"})
 
 	q := capture.last(t)
-	if !strings.Contains(q.SQL, "created_at >") {
-		t.Fatalf("valid since query missing strict created_at > filter: %s", q.SQL)
+	if !strings.Contains(q.SQL, "created_at) > strftime") {
+		t.Fatalf("valid since query missing strict normalized created_at > filter: %s", q.SQL)
 	}
 
 	all := []string{"newest", "newer", "exact-boundary", "older"}
@@ -260,11 +262,52 @@ func TestNotificationsSinceFilter(t *testing.T) {
 			logs := decodeNotificationsLogs(t, rec)
 			assertNotificationNames(t, logs, all)
 			q := capture.last(t)
-			if strings.Contains(q.SQL, "created_at >") {
+			if strings.Contains(q.SQL, "created_at) > strftime") {
 				t.Fatalf("invalid since %q must be ignored, but query filtered: %s", invalid, q.SQL)
 			}
 		})
 	}
+}
+
+// TestNotificationsSinceFilterTimezoneOffset pins the F2 fix: stored
+// created_at is offset-preserving TEXT (legacy local-time rows carry
+// "-05:00"), while the frontend sends UTC "Z" timestamps. A raw TEXT
+// comparison excluded local-time rows for a window equal to the server's
+// UTC offset; the normalized comparison must include rows whose true
+// instant is after `since` and exclude the exact boundary.
+func TestNotificationsSinceFilterTimezoneOffset(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	est := time.FixedZone("EST", -5*3600)
+	// 19:52 UTC == 14:52 EST; this is the RFC3339 "Z" string the frontend sends.
+	since := time.Date(2026, 12, 21, 19, 52, 0, 0, time.UTC)
+
+	entries := []AuditLog{
+		// 19:51 UTC — before the watermark, excluded.
+		{Action: "create", EntityName: "local-older", CreatedAt: time.Date(2026, 12, 21, 14, 51, 0, 0, est)},
+		// 19:52 UTC exactly — strict > must exclude it.
+		{Action: "create", EntityName: "local-boundary", CreatedAt: time.Date(2026, 12, 21, 14, 52, 0, 0, est)},
+		// 19:53 UTC — after the watermark; stored text "14:53...-05:00"
+		// sorts BEFORE the UTC since text, which was the blind window.
+		{Action: "create", EntityName: "local-newer", CreatedAt: time.Date(2026, 12, 21, 14, 53, 0, 0, est)},
+		// 19:54 UTC — post-fix UTC row.
+		{Action: "create", EntityName: "utc-newest", CreatedAt: time.Date(2026, 12, 21, 19, 54, 0, 0, time.UTC)},
+	}
+	seedNotifications(t, db, entries)
+
+	// Guard the fixture: the legacy row must actually be stored with its
+	// local offset, otherwise this test would prove nothing.
+	var stored string
+	if err := db.Raw("SELECT created_at FROM audit_logs WHERE entity_name = ?", "local-newer").Scan(&stored).Error; err != nil {
+		t.Fatalf("read raw created_at: %v", err)
+	}
+	if !strings.Contains(stored, "-05:00") {
+		t.Fatalf("fixture stored created_at = %q, expected local -05:00 offset text", stored)
+	}
+
+	handler := handleNotifications(db)
+	rec := notificationsRequest(t, handler, url.Values{"since": {since.Format(time.RFC3339)}})
+	logs := decodeNotificationsLogs(t, rec)
+	assertNotificationNames(t, logs, []string{"utc-newest", "local-newer"})
 }
 
 // ── Actions filter ─────────────────────────────────────────────────────
@@ -378,5 +421,290 @@ func TestNotificationsFindError(t *testing.T) {
 	}
 	if len(body) != 1 || body["error"] != "internal server error" {
 		t.Fatalf("500 body = %v, want {\"error\":\"internal server error\"}", body)
+	}
+}
+
+// ── Notification read state (server-side, per-user) ────────────────────
+
+func lastReadRequest(t *testing.T, handler http.HandlerFunc, method, body string, userID uint) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, "/api/notifications/last_read", rd)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if userID != 0 {
+		req = req.WithContext(context.WithValue(req.Context(), userContextKey, AuthUser{UserID: userID, Name: "tester"}))
+	}
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	return rec
+}
+
+// decodeLastRead asserts the 200 JSON contract and returns nil for an
+// explicit JSON null (a missing key fails the test — the frontend relies
+// on lastRead always being present).
+func decodeLastRead(t *testing.T, rec *httptest.ResponseRecorder) *string {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode lastRead response: %v (body=%s)", err, rec.Body.String())
+	}
+	raw, ok := body["lastRead"]
+	if !ok {
+		t.Fatalf("response missing lastRead key (body=%s)", rec.Body.String())
+	}
+	if string(raw) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("lastRead is neither string nor null: %s (%v)", raw, err)
+	}
+	return &s
+}
+
+func putLastRead(t *testing.T, handler http.HandlerFunc, userID uint, value string) *httptest.ResponseRecorder {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{"lastRead": value})
+	if err != nil {
+		t.Fatalf("marshal lastRead body: %v", err)
+	}
+	return lastReadRequest(t, handler, http.MethodPut, string(payload), userID)
+}
+
+func TestNotificationLastReadUnsetReturnsNull(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+
+	rec := lastReadRequest(t, get, http.MethodGet, "", 1)
+	if got := decodeLastRead(t, rec); got != nil {
+		t.Fatalf("unset lastRead = %q, want null", *got)
+	}
+	if !strings.Contains(rec.Body.String(), `"lastRead":null`) {
+		t.Fatalf("body = %s, want explicit {\"lastRead\":null}", rec.Body.String())
+	}
+}
+
+func TestNotificationLastReadPutStoresAndGetReturns(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+	put := handlePutNotificationLastRead(db)
+
+	const watermark = "2026-12-21T19:52:00.123Z"
+	rec := putLastRead(t, put, 1, watermark)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT expected 204, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("204 response must have empty body, got %q", rec.Body.String())
+	}
+
+	got := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 1))
+	if got == nil {
+		t.Fatal("GET after PUT returned null, want stored watermark")
+	}
+	wantTime, err := time.Parse(time.RFC3339, watermark)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	gotTime, err := time.Parse(time.RFC3339, *got)
+	if err != nil {
+		t.Fatalf("GET lastRead %q is not RFC3339: %v", *got, err)
+	}
+	if !gotTime.Equal(wantTime) {
+		t.Fatalf("GET lastRead = %q (%v), want instant %v", *got, gotTime, wantTime)
+	}
+
+	// Non-UTC input must be stored/returned normalized to UTC.
+	rec = putLastRead(t, put, 1, "2026-12-21T14:52:00-05:00")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT expected 204, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	got = decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 1))
+	if got == nil || *got != "2026-12-21T19:52:00Z" {
+		t.Fatalf("GET lastRead = %v, want 2026-12-21T19:52:00Z (UTC-normalized)", got)
+	}
+}
+
+func TestNotificationLastReadIsPerUser(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+	put := handlePutNotificationLastRead(db)
+
+	if got := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 1)); got != nil {
+		t.Fatalf("user 1 unset = %q, want null", *got)
+	}
+	if got := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 2)); got != nil {
+		t.Fatalf("user 2 unset = %q, want null", *got)
+	}
+
+	if rec := putLastRead(t, put, 1, "2026-12-21T19:52:00Z"); rec.Code != http.StatusNoContent {
+		t.Fatalf("user 1 PUT expected 204, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec := putLastRead(t, put, 2, "2026-12-22T08:00:00Z"); rec.Code != http.StatusNoContent {
+		t.Fatalf("user 2 PUT expected 204, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	got1 := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 1))
+	if got1 == nil || *got1 != "2026-12-21T19:52:00Z" {
+		t.Fatalf("user 1 lastRead = %v, want 2026-12-21T19:52:00Z", got1)
+	}
+	got2 := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 2))
+	if got2 == nil || *got2 != "2026-12-22T08:00:00Z" {
+		t.Fatalf("user 2 lastRead = %v, want 2026-12-22T08:00:00Z", got2)
+	}
+	if got3 := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 3)); got3 != nil {
+		t.Fatalf("user 3 lastRead = %q, want null (must not inherit other users' state)", *got3)
+	}
+
+	var count int64
+	if err := db.Model(&NotificationReadState{}).Count(&count).Error; err != nil {
+		t.Fatalf("count read states: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("read state rows = %d, want 2 (one per user that wrote)", count)
+	}
+}
+
+func TestNotificationLastReadPutUpserts(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+	put := handlePutNotificationLastRead(db)
+
+	const first = "2026-12-21T19:52:00Z"
+	const second = "2026-12-21T20:00:00Z"
+	for _, v := range []string{first, second} {
+		if rec := putLastRead(t, put, 7, v); rec.Code != http.StatusNoContent {
+			t.Fatalf("PUT %s expected 204, got %d (body=%s)", v, rec.Code, rec.Body.String())
+		}
+	}
+
+	got := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", 7))
+	if got == nil || *got != second {
+		t.Fatalf("GET after update = %v, want %s", got, second)
+	}
+	var count int64
+	if err := db.Model(&NotificationReadState{}).Where("user_id = ?", 7).Count(&count).Error; err != nil {
+		t.Fatalf("count read states: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("user 7 read state rows = %d, want 1 (upsert, not insert)", count)
+	}
+}
+
+// TestNotificationLastReadConcurrentUpsertSingleRow drives concurrent PUTs
+// through the ON CONFLICT upsert: without it, two writers could race a
+// SELECT-then-INSERT into the unique user_id index and one would fail.
+func TestNotificationLastReadConcurrentUpsertSingleRow(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	put := handlePutNotificationLastRead(db)
+
+	const writers = 8
+	var wg sync.WaitGroup
+	codes := make(chan int, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"lastRead":"2026-12-21T19:52:%02dZ"}`, i)
+			req := httptest.NewRequest(http.MethodPut, "/api/notifications/last_read", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(context.WithValue(req.Context(), userContextKey, AuthUser{UserID: 3, Name: "tester"}))
+			put(rec, req)
+			codes <- rec.Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusNoContent {
+			t.Fatalf("concurrent PUT status = %d, want 204", code)
+		}
+	}
+
+	var count int64
+	if err := db.Model(&NotificationReadState{}).Where("user_id = ?", 3).Count(&count).Error; err != nil {
+		t.Fatalf("count read states: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("concurrent upserts left %d rows for user 3, want 1", count)
+	}
+}
+
+func TestNotificationLastReadPutRejectsMalformed(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+	put := handlePutNotificationLastRead(db)
+
+	malformed := []string{
+		`{`,
+		`{}`,
+		`{"lastRead":null}`,
+		`{"lastRead":""}`,
+		`{"lastRead":"   "}`,
+		`{"lastRead":"not-a-timestamp"}`,
+		`{"lastRead":"2026-12-21"}`,
+		`{"lastRead":"2026-12-21T19:52:00"}`,
+		`{"lastRead":"2026-13-01T00:00:00Z"}`,
+		`{"lastRead":12345}`,
+	}
+	for i, body := range malformed {
+		userID := uint(100 + i)
+		t.Run(body, func(t *testing.T) {
+			rec := lastReadRequest(t, put, http.MethodPut, body, userID)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body=%s)", rec.Code, rec.Body.String())
+			}
+			var errBody map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+				t.Fatalf("decode 400 body: %v (body=%s)", err, rec.Body.String())
+			}
+			if errBody["error"] == "" {
+				t.Fatalf("400 body missing error message: %s", rec.Body.String())
+			}
+			if got := decodeLastRead(t, lastReadRequest(t, get, http.MethodGet, "", userID)); got != nil {
+				t.Fatalf("malformed PUT persisted state %q", *got)
+			}
+		})
+	}
+}
+
+func TestNotificationLastReadRequiresUser(t *testing.T) {
+	db := newNotificationsDB(t, true)
+	get := handleGetNotificationLastRead(db)
+	put := handlePutNotificationLastRead(db)
+
+	if rec := lastReadRequest(t, get, http.MethodGet, "", 0); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET without user expected 401, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec := lastReadRequest(t, put, http.MethodPut, `{"lastRead":"2026-12-21T19:52:00Z"}`, 0); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("PUT without user expected 401, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	var count int64
+	if err := db.Model(&NotificationReadState{}).Count(&count).Error; err != nil {
+		t.Fatalf("count read states: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("unauthenticated requests wrote %d read-state rows, want 0", count)
+	}
+}
+
+// TestNotificationReadStateAutoMigrated pins the db.go AutoMigrate entry:
+// OpenDB must create the notification_read_states table on boot.
+func TestNotificationReadStateAutoMigrated(t *testing.T) {
+	db := OpenDB()
+	if !db.Migrator().HasTable(&NotificationReadState{}) {
+		t.Fatal("notification_read_states table missing after OpenDB AutoMigrate")
 	}
 }

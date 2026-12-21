@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -40,6 +42,7 @@ type AppLogger struct {
 	logPath    string        // remembered so a failed open can be retried by rotateCheck
 	done       chan struct{} // closed on shutdown to stop rotation goroutine
 	closeOnce  sync.Once     // makes Close idempotent
+	closed     bool          // set under mu by Close so rotateCheck cannot reopen after Close
 }
 
 var (
@@ -82,7 +85,7 @@ func newAppLogger() *AppLogger {
 
 	al.logPath = logFile // rotateCheck retries the open on failure
 
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := openLogFile(logFile)
 	if err == nil {
 		al.file = f
 		al.fileLogger = log.New(f, "", 0)
@@ -239,6 +242,24 @@ func (l *AppLogger) emitLocked(level logLevel, reqID, msg string) {
 
 // ── Log rotation ────────────────────────────────────────────────────────
 
+// openLogFile opens a log file owner-read/write only (0600) and refuses to
+// follow symlinks. The default path is /tmp/server.log — a world-writable,
+// predictable location: 0644 let other local users read request paths, IPs
+// and user agents, and opening without O_NOFOLLOW allowed a local attacker
+// to pre-create a symlink so the service appends log data to another file
+// it can write. Chmod tightens files created by older versions with 0644.
+func openLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 const (
 	maxLogSize  = 10 * 1024 * 1024 // 10MB
 	maxLogFiles = 3
@@ -255,66 +276,82 @@ func (l *AppLogger) rotateCheck() {
 			return
 		case <-ticker.C:
 		}
-		l.mu.Lock()
-
-		// If the file was never opened (initial open failure) or a rotation
-		// reopen failed, retry once per tick — a transient SD-card error
-		// must not kill file logging permanently. The old code left `file`
-		// pointing at a CLOSED file after a failed reopen, so every later
-		// tick hit Stat() → error → continue forever with zero retry.
-		if l.file == nil {
-			if l.logPath != "" {
-				if f, err := os.OpenFile(l.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-					l.file = f
-					l.fileLogger = log.New(f, "", 0)
-					log.Printf("INFO: log file opened (after earlier failure)")
-				} else {
-					// File output is exactly what's broken — stderr is the
-					// only remaining channel. Bare log.Printf (not l.Error,
-					// which would deadlock on l.mu held above).
-					log.Printf("ERROR: log file open failed (will retry next tick): %v", err)
-				}
-			}
-			l.mu.Unlock()
-			continue
+		if !l.rotateStep() {
+			return
 		}
-		info, err := l.file.Stat()
-		if err != nil || info.Size() < maxLogSize {
-			l.mu.Unlock()
-			continue
-		}
-		// Rotate: close current, rename with .1/.2/.3, reopen
-		logPath := l.file.Name()
-		l.fileLogger = nil
-		l.file.Close()
-		l.file = nil // a failed reopen below must be retried, not hit a closed file
-
-		// Shift old backups: server.log.2 → server.log.3, etc.
-		for i := maxLogFiles - 1; i >= 1; i-- {
-			old := fmt.Sprintf("%s.%d", logPath, i)
-			new := fmt.Sprintf("%s.%d", logPath, i+1)
-			if err := os.Rename(old, new); err != nil && !os.IsNotExist(err) {
-				log.Printf("ERROR: log rotation rename %s -> %s failed: %v", old, new, err)
-			}
-		}
-		if err := os.Rename(logPath, logPath+".1"); err != nil && !os.IsNotExist(err) {
-			log.Printf("ERROR: log rotation rename %s -> %s.1 failed: %v", logPath, logPath, err)
-		}
-
-		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-			l.file = f
-			l.fileLogger = log.New(f, "", 0)
-		} else {
-			log.Printf("ERROR: log file reopen after rotation failed (will retry next tick): %v", err)
-		}
-		l.mu.Unlock()
 	}
+}
+
+// rotateStep performs one rotation check. Returns false once Close has run so
+// the ticker goroutine stops instead of reopening the log file.
+func (l *AppLogger) rotateStep() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Close flips l.closed under this same mutex. Without this check a tick
+	// already blocked on l.mu could acquire it AFTER Close returned, see
+	// file == nil, reopen logPath, and leave a live fileLogger writing to a
+	// file the caller believes is closed (fd leaked until process exit).
+	if l.closed {
+		return false
+	}
+
+	// If the file was never opened (initial open failure) or a rotation
+	// reopen failed, retry once per tick — a transient SD-card error
+	// must not kill file logging permanently. The old code left `file`
+	// pointing at a CLOSED file after a failed reopen, so every later
+	// tick hit Stat() → error → continue forever with zero retry.
+	if l.file == nil {
+		if l.logPath != "" {
+			if f, err := openLogFile(l.logPath); err == nil {
+				l.file = f
+				l.fileLogger = log.New(f, "", 0)
+				log.Printf("INFO: log file opened (after earlier failure)")
+			} else {
+				// File output is exactly what's broken — stderr is the
+				// only remaining channel. Bare log.Printf (not l.Error,
+				// which would deadlock on l.mu held above).
+				log.Printf("ERROR: log file open failed (will retry next tick): %v", err)
+			}
+		}
+		return true
+	}
+	info, err := l.file.Stat()
+	if err != nil || info.Size() < maxLogSize {
+		return true
+	}
+	// Rotate: close current, rename with .1/.2/.3, reopen
+	logPath := l.file.Name()
+	l.fileLogger = nil
+	l.file.Close()
+	l.file = nil // a failed reopen below must be retried, not hit a closed file
+
+	// Shift old backups: server.log.2 → server.log.3, etc.
+	for i := maxLogFiles - 1; i >= 1; i-- {
+		old := fmt.Sprintf("%s.%d", logPath, i)
+		new := fmt.Sprintf("%s.%d", logPath, i+1)
+		if err := os.Rename(old, new); err != nil && !os.IsNotExist(err) {
+			log.Printf("ERROR: log rotation rename %s -> %s failed: %v", old, new, err)
+		}
+	}
+	if err := os.Rename(logPath, logPath+".1"); err != nil && !os.IsNotExist(err) {
+		log.Printf("ERROR: log rotation rename %s -> %s.1 failed: %v", logPath, logPath, err)
+	}
+
+	if f, err := openLogFile(logPath); err == nil {
+		l.file = f
+		l.fileLogger = log.New(f, "", 0)
+	} else {
+		log.Printf("ERROR: log file reopen after rotation failed (will retry next tick): %v", err)
+	}
+	return true
 }
 
 // Close flushes and closes the log file. Stops the rotation goroutine.
 // Idempotent: closeOnce guards the done-channel close.
 func (l *AppLogger) Close() {
 	l.mu.Lock()
+	l.closed = true // blocks rotateStep from reopening the file after Close
 	if l.file != nil {
 		l.file.Close()
 		l.file = nil
@@ -407,12 +444,16 @@ func requestLoggingMiddleware(next http.Handler) http.Handler {
 		// Wrap response writer to capture status code
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 
-		logger.DebugReq(reqID, "%s %s from %s (UA: %s)", r.Method, r.URL.Path, r.RemoteAddr, truncate(r.UserAgent(), 80))
+		// r.URL.Path is percent-decoded by net/http, so %0A/%0D/%1B arrive
+		// as literal control characters; User-Agent is raw header text.
+		// Escape them before logging or a request can forge extra log lines
+		// / inject terminal sequences into journald and the log file.
+		logger.DebugReq(reqID, "%s %s from %s (UA: %s)", r.Method, sanitizeLog(r.URL.Path), r.RemoteAddr, sanitizeLog(truncate(r.UserAgent(), 80)))
 
 		next.ServeHTTP(rw, r)
 
 		duration := time.Since(start)
-		msg := fmt.Sprintf("%s %s → %d (%s)", r.Method, r.URL.Path, rw.statusCode, duration.Round(time.Microsecond))
+		msg := fmt.Sprintf("%s %s → %d (%s)", r.Method, sanitizeLog(r.URL.Path), rw.statusCode, duration.Round(time.Microsecond))
 
 		if rw.statusCode >= 500 {
 			logger.ErrorReqRaw(reqID, msg)
@@ -424,9 +465,52 @@ func requestLoggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
+// sanitizeLog escapes C0 control bytes (0x00–0x1F) and DEL as \xNN so
+// attacker-controlled request data (percent-decoded URL paths, raw
+// User-Agent headers) cannot inject forged log lines or ANSI/terminal
+// escape sequences into the log file or journald. Operates byte-wise:
+// control bytes are ASCII and never appear inside a multibyte UTF-8
+// sequence, so valid UTF-8 passes through untouched.
+func sanitizeLog(s string) string {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			b.WriteString(`\x`)
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// truncate shortens s to at most maxLen runes, appending "..." when it
+// cuts. Rune-aware so a multibyte character is never split into invalid
+// UTF-8 (the old byte slice could cut mid-sequence and emit broken bytes).
+func truncate(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
