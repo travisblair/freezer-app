@@ -14,6 +14,7 @@ interface Props {
 export default function LinkBarcode(props: Props) {
   const [query, setQuery] = createSignal("");
   const [results, setResults] = createSignal<Item[]>([]);
+  const [searchError, setSearchError] = createSignal(false);
   const [selectedId, setSelectedId] = createSignal<number | null>(null);
   const [linking, setLinking] = createSignal(false);
 
@@ -23,26 +24,47 @@ export default function LinkBarcode(props: Props) {
   // response used to repopulate results under an empty/older search.
   let searchSeq = 0;
 
+  async function runSearch(val: string, seq: number) {
+    try {
+      const items = await api.searchItems(val);
+      if (seq !== searchSeq) return; // superseded or cleared
+      setSearchError(false);
+      setResults(items);
+    } catch {
+      if (seq !== searchSeq) return;
+      // A failed search must not read as "No items found": the user would
+      // conclude the existing item is absent and link the barcode to the
+      // wrong item (or give up and create a duplicate).
+      setSearchError(true);
+      setResults([]);
+    }
+  }
+
+  function retrySearch() {
+    const q = query().trim();
+    if (!q) return;
+    searchDebounce.cancel();
+    void runSearch(q, ++searchSeq);
+  }
+
   function handleSearchInput(e: Event) {
     const target = e.target as HTMLInputElement;
     const val = target.value;
     setQuery(val);
+    // Results are about to be replaced (or cleared): the previous
+    // selection would stay enabled while its row is no longer visible,
+    // letting "Link & Add" link the barcode to a hidden item.
+    setSelectedId(null);
     searchDebounce.cancel();
+    setSearchError(false);
     if (!val.trim()) {
       searchSeq++; // invalidate any in-flight fetch
       setResults([]);
       return;
     }
     const seq = ++searchSeq;
-    searchDebounce.schedule(async () => {
-      try {
-        const items = await api.searchItems(val.trim());
-        if (seq !== searchSeq) return; // superseded or cleared
-        setResults(items);
-      } catch {
-        // Silently ignore search errors — user can retry
-        if (seq === searchSeq) setResults([]);
-      }
+    searchDebounce.schedule(() => {
+      void runSearch(val.trim(), seq);
     });
   }
 
@@ -94,7 +116,18 @@ export default function LinkBarcode(props: Props) {
         class="link-barcode-search"
       />
 
-      {results().length > 0 && (
+      {searchError() && (
+        <div class="search-error">
+          <p class="center-text">
+            Search failed. Check your connection and try again.
+          </p>
+          <button type="button" class="secondary" onClick={retrySearch}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!searchError() && results().length > 0 && (
         <div class="link-barcode-results">
           <For each={results()}>{(item) => (
             <label
@@ -114,7 +147,7 @@ export default function LinkBarcode(props: Props) {
         </div>
       )}
 
-      {query().trim() && results().length === 0 && (
+      {query().trim() && !searchError() && results().length === 0 && (
         <p class="center-text">No items found for "{query()}"</p>
       )}
     </BaseModal>
