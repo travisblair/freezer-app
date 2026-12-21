@@ -98,6 +98,17 @@ export default tseslint.config(
     },
   },
   {
+    // App shell components at src root (App.tsx) are components too: the
+    // timer/network ban must not have a hole there. Hooks stay allowed
+    // (useAppTimers is the sanctioned home for the shell's timers, F29).
+    // no-createeffect-in-components stays components-only — the shell may
+    // own effects.
+    files: ["src/*.tsx"],
+    rules: {
+      "no-restricted-globals": ["error", ...componentBannedGlobals],
+    },
+  },
+  {
     // The transport layer is the one file allowed to touch the network.
     files: ["src/api.ts"],
     rules: {
