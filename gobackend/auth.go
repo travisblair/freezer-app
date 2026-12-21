@@ -71,7 +71,11 @@ func hashToken(token string) string {
 // After authMaxFailures consecutive failures from an IP, subsequent
 // attempts are progressively delayed before returning 401. The attacker
 // sees no 429 — just an increasingly "slow" server. A concurrency cap
-// (10 slots) prevents resource exhaustion; when full, fall back to 429.
+// (10 slots) bounds both the delayed sleeps and password checks:
+// pre-threshold bursts bypass the delay (failures are recorded only
+// after bcrypt returns) and would otherwise run unbounded concurrent
+// cost-10 bcrypt work — an unauthenticated CPU DoS + guess amplifier.
+// When slots are full, fall back to 429.
 
 const (
 	authMaxFailures = 5
@@ -138,6 +142,23 @@ func authShouldDelay(ip string) bool {
 		// Slots full — fall back to hard rate limit
 		return false
 	}
+}
+
+// claimBcryptSlot reserves one of the bounded authDelaySem slots for a
+// password comparison. Returns false when all slots are busy (caller
+// responds 429). Pre-threshold bursts all pass authShouldDelay and would
+// otherwise run unbounded concurrent cost-10 bcrypt hashes.
+func claimBcryptSlot() bool {
+	select {
+	case authDelaySem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseBcryptSlot() {
+	<-authDelaySem
 }
 
 func authRecordFailure(ip string) {
@@ -254,20 +275,25 @@ func authHandler(db *gorm.DB) http.HandlerFunc {
 		// Cap request body: auth payloads (email + password) shouldn't exceed 64 KB
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 
-		ip := clientIP(r)
-		if !authShouldDelay(ip) {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{
-				"error": "Too many attempts. Try again later.",
-			})
-			return
-		}
-
+		// Decode BEFORE authShouldDelay: the server's ReadTimeout (10s) is
+		// shorter than the 15s/30s/60s delay tiers, so reading the body
+		// after sleeping can hit the expired read deadline (especially when
+		// the body exceeds net/http's 4 KB header buffer) and misreport a
+		// valid request as "invalid JSON".
 		var body struct {
 			Email    string `json:"email"`
 			Password string `json:"password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+
+		ip := clientIP(r)
+		if !authShouldDelay(ip) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "Too many attempts. Try again later.",
+			})
 			return
 		}
 
@@ -279,7 +305,23 @@ func authHandler(db *gorm.DB) http.HandlerFunc {
 		}
 
 		var user User
-		if err := db.Where("email = ?", body.Email).First(&user).Error; err != nil {
+		lookupErr := db.Where("email = ?", body.Email).First(&user).Error
+
+		// Bound concurrent bcrypt: pre-threshold bursts all pass
+		// authShouldDelay (failures are recorded only after bcrypt
+		// returns), so without this claim a fresh IP can run unlimited
+		// concurrent cost-10 hashes — unauthenticated CPU DoS and a burst
+		// guess amplifier. Both checkPassword paths below run while one
+		// authDelaySem slot is held; all slots busy → fail fast with 429.
+		if !claimBcryptSlot() {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "Too many attempts. Try again later.",
+			})
+			return
+		}
+		defer releaseBcryptSlot()
+
+		if lookupErr != nil {
 			authRecordFailure(ip)
 			// Don't reveal whether the email exists — compare against a real bcrypt hash
 			// to keep timing consistent with successful password checks.
