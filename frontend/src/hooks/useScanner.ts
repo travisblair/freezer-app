@@ -2,6 +2,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { useCamera } from "./useCamera";
 import { api } from "../api";
 import { bumpItemsVersion, flashStatus } from "../store";
+import { resolveScanShelf } from "../helpers";
 import type { Item, DuplicateOfferData, Shelf, ApiError } from "../types";
 import {
   SCANNER_DUPLICATE_COOLDOWN_MS,
@@ -90,6 +91,10 @@ export function useScanner(): ScannerControls {
 
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let processingTimer: ReturnType<typeof setTimeout> | null = null;
+  // Monotonic scan generation. The 5s processing timeout frees isProcessing
+  // while a slow getItem can still be in flight, so a second scan may start
+  // and resolve first — the older response must not overwrite its state.
+  let scanGen = 0;
 
   function clearFeedbackLater() {
     if (feedbackTimer) clearTimeout(feedbackTimer);
@@ -122,34 +127,41 @@ export function useScanner(): ScannerControls {
     lastScannedTime = now;
 
     if (isProcessing()) return;
+    const gen = ++scanGen;
     startProcessing();
     // Re-arm the shelf pick for THIS scan: a shelf chosen for a previous
-    // create/link/duplicate flow must never leak into a later scan. Known
-    // barcodes resolve their shelf from the item itself (resolveScanShelf);
-    // only the unknown-barcode prompt dropdown uses selectedShelfId.
+    // create flow must never leak into a later scan. Known-barcode scans and
+    // link/duplicate resolution resolve the target shelf from the item
+    // itself (resolveScanShelf); only the unknown-barcode prompt dropdown
+    // uses selectedShelfId.
     setSelectedShelfId(1);
 
     try {
       const data = await api.getItem(decodedText);
+      if (gen !== scanGen) return; // superseded by a newer scan or collapse
       if (data.found) {
         const item = data.item as Item;
         // Known barcode: never auto-dump. Stop the camera and let the user
         // pick shelf + qty in ScanShelfModal (handleConfirmScanShelf).
-        doneProcessing();
         await cam.stopCamera();
+        if (gen !== scanGen) return;
+        doneProcessing();
         setScanPrompt({ barcode: decodedText, item });
       } else if (mode() === "decrement") {
         // Decrement mode + unknown barcode: show specialized prompt
-        doneProcessing();
         await cam.stopCamera();
+        if (gen !== scanGen) return;
+        doneProcessing();
         setPrompt({ barcode: decodedText, mode: "decrement-block" });
       } else {
         // Increment mode + unknown barcode: normal create/link/ignore prompt
-        doneProcessing();
         await cam.stopCamera();
+        if (gen !== scanGen) return;
+        doneProcessing();
         setPrompt({ barcode: decodedText });
       }
     } catch (err: unknown) {
+      if (gen !== scanGen) return; // stale failure from a superseded scan
       // (The old "STALE_RESPONSE" branch here was dead — nothing ever
       // throws that sentinel. Every rejection surfaces feedback.)
       setFeedback({ type: "error" });
@@ -218,17 +230,22 @@ export function useScanner(): ScannerControls {
     const bc = linkBarcode();
     setLinkBarcode(null);
     doneProcessing();
-    // Step 1: link the barcode
+    // Step 1: link the barcode. The response is the reloaded item; its
+    // shelves/lastShelfId say where its stock lives.
+    let linked: Item;
     try {
-      await api.linkBarcode(itemId, bc!);
+      linked = await api.linkBarcode(itemId, bc!);
     } catch {
       setFeedback({ type: "error" });
       clearFeedbackLater();
       return;
     }
-    // Step 2: scan the newly linked barcode
+    // Step 2: scan the newly linked barcode onto the existing item's own
+    // shelf (first shelf / lastShelfId), never the re-armed
+    // selectedShelfId(1): the link modal has no shelf picker, so a stale
+    // default used to strand existing stock on shelf 1.
     try {
-      await api.scan(bc!, mode(), quantity(), selectedShelfId());
+      await api.scan(bc!, mode(), quantity(), resolveScanShelf(linked));
       bumpItemsVersion();
       setFeedback({ type: "success" });
       clearFeedbackLater();
@@ -280,6 +297,15 @@ export function useScanner(): ScannerControls {
 
   async function toggleExpanded() {
     if (expanded()) {
+      // Collapsing abandons any pending scan/modal: bump the generation so an
+      // in-flight lookup can't resurrect a prompt after reopen, then clear
+      // every scanner overlay and the processing lock.
+      scanGen++;
+      setPrompt(null);
+      setScanPrompt(null);
+      setLinkBarcode(null);
+      setDuplicateOffer(null);
+      doneProcessing();
       await cam.stopCamera();
       setExpanded(false);
     } else {
@@ -297,8 +323,11 @@ export function useScanner(): ScannerControls {
     const offer = duplicateOffer();
     setDuplicateOffer(null);
     doneProcessing();
+    // DuplicateOffer has no shelf picker: use the existing item's own shelf
+    // (first shelf / lastShelfId), not the re-armed selectedShelfId(1).
+    const targetShelfId = resolveScanShelf(offer!.existing);
     try {
-      await api.scan(offer!.barcode, resolveMode, quantity(), selectedShelfId());
+      await api.scan(offer!.barcode, resolveMode, quantity(), targetShelfId);
       bumpItemsVersion();
       setFeedback({ type: "success" });
       clearFeedbackLater();
@@ -310,6 +339,7 @@ export function useScanner(): ScannerControls {
   }
 
   onCleanup(() => {
+    scanGen++; // drop any in-flight lookup response after unmount
     cam.cleanup();
     if (feedbackTimer) clearTimeout(feedbackTimer);
     if (processingTimer) clearTimeout(processingTimer);
