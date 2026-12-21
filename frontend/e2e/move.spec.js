@@ -50,4 +50,45 @@ test.describe("Move Modal", () => {
 
     await expect(page.getByText("Move Chicken Breast")).not.toBeVisible();
   });
+
+  test("Save disables while in flight and a double-click sends one request", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    await authenticate(page);
+
+    await page.getByPlaceholder("New shelf name...").fill("Target Shelf");
+    await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Target Shelf" })).toBeVisible();
+
+    // Hold the move response so the in-flight state is observable.
+    let moveRequests = 0;
+    let releaseMove;
+    const held = new Promise((resolve) => { releaseMove = resolve; });
+    await page.route("**/api/item-shelf/move", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      moveRequests++;
+      await held;
+      await route.fallback();
+    });
+
+    const row = itemRow(page, "Chicken Breast");
+    await clickKebabItem(row, "Move");
+    const dialog = page.locator(".modal-overlay");
+    const save = dialog.getByRole("button", { name: "Save" });
+    await expect(save).toBeEnabled();
+
+    // Two clicks in the same tick: the disabled button + busy guard must
+    // collapse them into exactly one move request (double-moving stock was
+    // the bug).
+    await save.evaluate((btn) => { btn.click(); btn.click(); });
+    await expect(save).toBeDisabled();
+    await expect(save).toHaveAttribute("aria-busy", "true");
+    await expect.poll(() => moveRequests).toBeGreaterThan(0);
+    await page.waitForTimeout(150);
+    expect(moveRequests).toBe(1);
+
+    releaseMove();
+    await expect(page.locator(".modal-overlay")).toHaveCount(0);
+    const target = page.locator(".shelf-section").filter({ hasText: "Target Shelf" });
+    await expect(target.getByRole("row", { name: /Chicken Breast/ }).locator(".count-input")).toHaveValue("3");
+  });
 });

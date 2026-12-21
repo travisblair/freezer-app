@@ -120,4 +120,42 @@ test.describe("Bulk Move Modal", () => {
     // Selection bar should be gone now (the bug was it persisted)
     await expect(page.getByText(/selected/)).not.toBeVisible();
   });
+
+  test("Move All disables while in flight and a double-click sends one request", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    await authenticate(page);
+
+    await page.getByPlaceholder("New shelf name...").fill("Target Shelf");
+    await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Target Shelf" })).toBeVisible();
+
+    await itemRow(page, "Chicken Breast").getByRole("checkbox").check();
+    await page.getByRole("button", { name: "Move Selected" }).click();
+    const dialog = page.locator(".modal-overlay");
+    await expect(dialog.getByText("Move 1 item")).toBeVisible();
+
+    let moveRequests = 0;
+    let releaseMove;
+    const held = new Promise((resolve) => { releaseMove = resolve; });
+    await page.route("**/api/item-shelf/move", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      moveRequests++;
+      await held;
+      await route.fallback();
+    });
+
+    const moveAll = dialog.getByRole("button", { name: "Move All" });
+    await expect(moveAll).toBeEnabled();
+    await moveAll.evaluate((btn) => { btn.click(); btn.click(); });
+    await expect(moveAll).toBeDisabled();
+    await expect(moveAll).toHaveAttribute("aria-busy", "true");
+    await expect.poll(() => moveRequests).toBeGreaterThan(0);
+    await page.waitForTimeout(150);
+    expect(moveRequests).toBe(1);
+
+    releaseMove();
+    await expect(page.locator(".modal-overlay")).toHaveCount(0);
+    const target = page.locator(".shelf-section").filter({ hasText: "Target Shelf" });
+    await expect(target.getByRole("row", { name: /Chicken Breast/ }).locator(".count-input")).toHaveValue("3");
+  });
 });
