@@ -1,8 +1,8 @@
-import { createSignal, For } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { api } from "../api";
-import type { Shelf, List } from "../types";
+import type { ApiError, Shelf, List } from "../types";
 import BaseModal from "./BaseModal";
-import { bumpItemsVersion } from "../store";
+import { bumpItemsVersion, flashStatus } from "../store";
 
 export interface BulkMoveItemData {
   itemId: number;
@@ -20,11 +20,21 @@ interface Props {
   onCancel: () => void;
 }
 
+/** Prefer the backend's JSON `error` field for user-facing feedback. */
+function errorText(err: unknown, fallback: string): string {
+  const apiErr = err as ApiError;
+  return apiErr?.error || apiErr?.message || fallback;
+}
+
 export default function BulkMoveModal(props: Props) {
   const targetShelves = () =>
     props.allShelves.filter(
-      (s) => !props.items.every((i) => i.sourceShelfId === s.id)
+      // Exclude ANY shelf that is a source for ANY selected item. Offering a
+      // source as a target used to fail mid-loop ("source and target shelf
+      // must be different") after earlier items had already moved.
+      (s) => !props.items.some((i) => i.sourceShelfId === s.id)
     );
+  const hasTarget = () => targetShelves().length > 0;
 
   const initTarget = () => targetShelves()[0]?.id ?? 1;
   const [moveTarget, setMoveTarget] = createSignal(initTarget());
@@ -33,27 +43,58 @@ export default function BulkMoveModal(props: Props) {
     Object.fromEntries(props.items.map((i) => [i.itemId, i.count]))
   );
   const [moving, setMoving] = createSignal(false);
+  // Item ids already moved server-side in this modal session. After a partial
+  // failure the modal stays open for retry; without this set a retry would
+  // move the earlier items a second time (or 404 on their emptied source).
+  const [movedIds, setMovedIds] = createSignal<Set<number>>(new Set());
 
   function setQty(itemId: number, val: number) {
     const item = props.items.find((i) => i.itemId === itemId);
     const max = item?.count ?? 1;
-    setQuantities((prev) => ({ ...prev, [itemId]: Math.max(1, Math.min(val, max)) }));
+    // A 0-count (out-of-stock) row has no valid quantity; keep it at 0 so
+    // doMove skips it instead of sending a doomed qty=1 move.
+    if (max <= 0) {
+      setQuantities((prev) => ({ ...prev, [itemId]: 0 }));
+      return;
+    }
+    const safe = Number.isFinite(val) ? val : 1;
+    setQuantities((prev) => ({
+      ...prev,
+      [itemId]: Math.max(1, Math.min(safe, max)),
+    }));
   }
 
   async function doMove() {
+    // Busy guard: two rapid submits overlap the loop below; each call reads
+    // the live count, so every item would be moved twice. The disabled button
+    // blocks UI clicks; this guard covers same-tick events too.
+    if (moving() || !hasTarget()) return;
     setMoving(true);
+    const pending = props.items.filter((i) => !movedIds().has(i.itemId));
     try {
       const target = moveTarget();
-      for (const item of props.items) {
+      for (const item of pending) {
         const qty = quantities()[item.itemId] ?? item.count;
         if (qty > 0) {
           await api.moveItem(item.itemId, item.sourceShelfId, target, qty);
+          setMovedIds((prev) => new Set(prev).add(item.itemId));
         }
       }
       bumpItemsVersion();
+      // Close only after every move settled successfully.
       props.onDone();
     } catch (err) {
-      if (import.meta.env.DEV) console.error("Bulk move failed", err);
+      // Stop at the first failure (the loop throws), but earlier items DID
+      // move server-side: bump so the table reconciles with the server and
+      // report how far we got. movedIds keeps a retry from double-moving.
+      const moved = movedIds().size;
+      if (moved > 0) bumpItemsVersion();
+      const detail = errorText(err, "Bulk move failed");
+      flashStatus(
+        moved > 0
+          ? `Moved ${moved} of ${props.items.length} before failing: ${detail}`
+          : detail
+      );
     } finally {
       setMoving(false);
     }
@@ -64,7 +105,12 @@ export default function BulkMoveModal(props: Props) {
       <button type="button" class="secondary" onClick={() => props.onCancel()}>
         Cancel
       </button>
-      <button type="button" onClick={doMove} aria-busy={moving()}>
+      <button
+        type="button"
+        onClick={doMove}
+        disabled={moving() || !hasTarget()}
+        aria-busy={moving()}
+      >
         Move All
       </button>
     </>
@@ -76,6 +122,9 @@ export default function BulkMoveModal(props: Props) {
       onClose={props.onCancel}
       footer={footer}
     >
+      <Show when={!hasTarget()}>
+        <p role="alert">No shelf is available as a destination.</p>
+      </Show>
       <label>
         To shelf
         <select
