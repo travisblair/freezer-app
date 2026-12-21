@@ -10,6 +10,14 @@ import (
 	"gorm.io/gorm"
 )
 
+// Sentinel errors for transaction failure classification inside the shelf
+// handlers (never classify by matching error text).
+var (
+	errNoDefaultShelf     = errors.New("no default shelf found for this list")
+	errDeleteDefaultShelf = errors.New("cannot delete the default shelf")
+	errInvalidShelfOrder  = errors.New("invalid shelf order")
+)
+
 // ── Shelf CRUD ──────────────────────────────────────────────────────────
 
 func handleListShelves(db *gorm.DB) http.HandlerFunc {
@@ -78,7 +86,13 @@ func handleCreateShelf(db *gorm.DB) http.HandlerFunc {
 				return err
 			}
 			shelf.Position = maxPos + 1
-			return tx.Create(&shelf).Error
+			if err := tx.Create(&shelf).Error; err != nil {
+				return err
+			}
+			// ShelfAudit commits or rolls back WITH the shelf: a crash or
+			// failed insert must not leave a shelf with no audit trail
+			// (delete already writes its ShelfAudit inside its tx).
+			return tx.Create(&ShelfAudit{ShelfID: shelf.ID, ListID: &shelf.ListID, Name: name, Action: "created"}).Error
 		})
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -88,9 +102,6 @@ func handleCreateShelf(db *gorm.DB) http.HandlerFunc {
 			GetLogger().Error("createShelf transaction failed: %v", err)
 			errorJSON(w, http.StatusInternalServerError, "failed to create shelf")
 			return
-		}
-		if err := db.Create(&ShelfAudit{ShelfID: shelf.ID, ListID: &shelf.ListID, Name: name, Action: "created"}).Error; err != nil {
-			GetLogger().Error("createShelf audit insert failed: %v", err)
 		}
 		logAudit(db, r, "shelf_create", "shelf", shelf.ID, name, auditDetails(map[string]any{"list_id": listID}))
 		writeJSON(w, http.StatusCreated, shelf)
@@ -134,16 +145,31 @@ func handleUpdateShelf(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		shelf.Name = name
-		result := db.Model(&shelf).Update("name", name)
-		if result.Error != nil {
-			GetLogger().Error("updateShelf failed for shelf %d: %v", shelf.ID, result.Error)
+		// Rename and audit in ONE transaction: a failed audit insert must
+		// roll back the rename so every shelf mutation carries its audit
+		// row (same invariant as create/delete). RowsAffected catches a
+		// concurrent delete between the lookup above and this UPDATE —
+		// otherwise a no-op update would return 200 plus a bogus audit.
+		err = db.Transaction(func(tx *gorm.DB) error {
+			result := tx.Model(&shelf).Update("name", name)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return tx.Create(&ShelfAudit{ShelfID: shelf.ID, ListID: &shelf.ListID, Name: name, Action: "renamed"}).Error
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				errorJSON(w, http.StatusNotFound, "shelf not found")
+				return
+			}
+			GetLogger().Error("updateShelf failed for shelf %d: %v", shelf.ID, err)
 			errorJSON(w, http.StatusInternalServerError, "failed to update shelf")
 			return
 		}
-		if err := db.Create(&ShelfAudit{ShelfID: shelf.ID, ListID: &shelf.ListID, Name: name, Action: "renamed"}).Error; err != nil {
-			GetLogger().Error("updateShelf audit insert failed: %v", err)
-		}
+		shelf.Name = name
 		logAudit(db, r, "shelf_update", "shelf", shelf.ID, name, "")
 		writeJSON(w, http.StatusOK, shelf)
 	}
@@ -171,16 +197,24 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 
 		// Find the default shelf for this shelf's list for merge target.
 		// This is the first shelf the user sees (lowest position) in the
-		// same list.
-		var defaultShelf Shelf
-		if err := db.Where("list_id = ?", shelf.ListID).Order("position ASC, id ASC").First(&defaultShelf).Error; err != nil {
-			// Shouldn't happen — every list has at least one shelf.
-			errorJSON(w, http.StatusInternalServerError, "no default shelf found for this list")
+		// same list. Pre-check outside the transaction so deleting the
+		// default shelf is rejected before any writes; the transaction
+		// re-resolves it below because a concurrent reorder can change it.
+		var currentDefault Shelf
+		if err := db.Where("list_id = ?", shelf.ListID).Order("position ASC, id ASC").First(&currentDefault).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// Shouldn't happen — every list has at least one shelf.
+				GetLogger().Error("deleteShelf: no default shelf found for shelf %d (list %d)", shelf.ID, shelf.ListID)
+				errorJSON(w, http.StatusInternalServerError, "no default shelf found for this list")
+			} else {
+				GetLogger().Error("deleteShelf default shelf lookup failed for shelf %d (list %d): %v", shelf.ID, shelf.ListID, err)
+				errorJSON(w, http.StatusInternalServerError, "internal server error")
+			}
 			return
 		}
 
 		// Don't allow deleting the default shelf if it's the anchor for its list.
-		if uint(id) == defaultShelf.ID {
+		if uint(id) == currentDefault.ID {
 			errorJSON(w, http.StatusBadRequest, "cannot delete the default shelf")
 			return
 		}
@@ -188,6 +222,24 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 		// Move all items on this shelf to the list's default shelf, merging counts.
 		// Run in a transaction so a crash mid-way doesn't leave orphaned rows.
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			// Re-resolve the merge target INSIDE the transaction: a reorder
+			// committing between the pre-check above and BEGIN changes which
+			// shelf is first, and moving rows onto the stale target (which
+			// may since have been deleted) would leave ItemShelf rows
+			// pointing at a nonexistent shelf_id (no FK on shelf_id).
+			var defaultShelf Shelf
+			if err := tx.Where("list_id = ?", shelf.ListID).Order("position ASC, id ASC").First(&defaultShelf).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errNoDefaultShelf
+				}
+				return err
+			}
+			// A concurrent reorder can also make the shelf being deleted
+			// the default; merging it into itself would double its counts.
+			if defaultShelf.ID == shelf.ID {
+				return errDeleteDefaultShelf
+			}
+
 			var itemShelves []ItemShelf
 			if err := tx.Where("shelf_id = ?", id).Find(&itemShelves).Error; err != nil {
 				return err
@@ -195,7 +247,9 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 
 			for _, is := range itemShelves {
 				var existing ItemShelf
-				if err := tx.Where("item_id = ? AND shelf_id = ?", is.ItemID, defaultShelf.ID).First(&existing).Error; err == nil {
+				lookupErr := tx.Where("item_id = ? AND shelf_id = ?", is.ItemID, defaultShelf.ID).First(&existing).Error
+				switch {
+				case lookupErr == nil:
 					// Already on default shelf — merge counts
 					if err := tx.Model(&existing).Update("count", gorm.Expr("count + ?", is.Count)).Error; err != nil {
 						return err
@@ -203,20 +257,40 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 					if err := tx.Delete(&is).Error; err != nil {
 						return err
 					}
-				} else {
+				case errors.Is(lookupErr, gorm.ErrRecordNotFound):
 					// Move to default shelf
 					if err := tx.Model(&is).Update("shelf_id", defaultShelf.ID).Error; err != nil {
 						return err
 					}
+				default:
+					// Any other error is a real failure, not "row absent";
+					// propagating it aborts the tx instead of guessing.
+					return lookupErr
 				}
 			}
-			if err := tx.Delete(&shelf).Error; err != nil {
-				return err
+			deleteResult := tx.Delete(&shelf)
+			if deleteResult.Error != nil {
+				return deleteResult.Error
+			}
+			if deleteResult.RowsAffected == 0 {
+				// A concurrent delete already removed the shelf; report 404
+				// and don't write a second ShelfAudit "deleted" row.
+				return gorm.ErrRecordNotFound
 			}
 			return tx.Create(&ShelfAudit{ShelfID: shelf.ID, ListID: &shelf.ListID, Name: shelf.Name, Action: "deleted"}).Error
 		}); err != nil {
-			GetLogger().Error("delete shelf transaction failed: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+			switch {
+			case errors.Is(err, errNoDefaultShelf):
+				GetLogger().Error("deleteShelf: no default shelf found for shelf %d (list %d)", shelf.ID, shelf.ListID)
+				errorJSON(w, http.StatusInternalServerError, "no default shelf found for this list")
+			case errors.Is(err, errDeleteDefaultShelf):
+				errorJSON(w, http.StatusBadRequest, "cannot delete the default shelf")
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				errorJSON(w, http.StatusNotFound, "shelf not found")
+			default:
+				GetLogger().Error("delete shelf transaction failed: %v", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+			}
 			return
 		}
 		logAudit(db, r, "shelf_delete", "shelf", shelf.ID, shelf.Name, "")
@@ -263,44 +337,54 @@ func handleReorderShelves(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		var listShelfIDs []uint
-		if err := db.Model(&Shelf{}).Where("list_id = ?", body.ListID).Pluck("id", &listShelfIDs).Error; err != nil {
-			GetLogger().Error("reorderShelves shelf lookup failed for list %d: %v", body.ListID, err)
-			errorJSON(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
-		// The payload must be a permutation of the list's shelves. A stale
-		// client (or a shelf created in another tab) would otherwise leave
-		// rows at colliding positions.
-		if len(listShelfIDs) != len(body.ShelfIDs) {
-			invalid()
-			return
-		}
-		belongs := make(map[uint]bool, len(listShelfIDs))
-		for _, id := range listShelfIDs {
-			belongs[id] = true
-		}
-		seen := make(map[uint]bool, len(body.ShelfIDs))
-		for _, id := range body.ShelfIDs {
-			if !belongs[id] || seen[id] {
-				invalid()
-				return
-			}
-			seen[id] = true
-		}
-
-		// One transaction: all-or-nothing, so a failure halfway can never
-		// leave two shelves sharing a position. Positions are 1-based:
-		// 0 is the boot-backfill sentinel ("never ordered"), and assigning
-		// it here would let the next boot overwrite the first shelf.
+		// One transaction: validate the permutation AND apply it atomically.
+		// The pluck + membership check must share the transaction with the
+		// updates — validating on db before BEGIN lets a concurrent shelf
+		// create/delete between validation and tx make the guard stale
+		// (deleted ids update 0 rows; a new shelf is silently omitted).
+		// All-or-nothing also means a failure halfway can never leave two
+		// shelves sharing a position. Positions are 1-based: 0 is the
+		// boot-backfill sentinel ("never ordered"), and assigning it here
+		// would let the next boot overwrite the first shelf.
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			var listShelfIDs []uint
+			if err := tx.Model(&Shelf{}).Where("list_id = ?", body.ListID).Pluck("id", &listShelfIDs).Error; err != nil {
+				return err
+			}
+			// The payload must be a permutation of the list's shelves. A stale
+			// client (or a shelf created in another tab) would otherwise leave
+			// rows at colliding positions.
+			if len(listShelfIDs) != len(body.ShelfIDs) {
+				return errInvalidShelfOrder
+			}
+			belongs := make(map[uint]bool, len(listShelfIDs))
+			for _, id := range listShelfIDs {
+				belongs[id] = true
+			}
+			seen := make(map[uint]bool, len(body.ShelfIDs))
+			for _, id := range body.ShelfIDs {
+				if !belongs[id] || seen[id] {
+					return errInvalidShelfOrder
+				}
+				seen[id] = true
+			}
 			for i, id := range body.ShelfIDs {
-				if err := tx.Model(&Shelf{}).Where("id = ?", id).Update("position", i+1).Error; err != nil {
-					return err
+				result := tx.Model(&Shelf{}).Where("id = ?", id).Update("position", i+1)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					// Shelf vanished since the pluck (a stale set); treat
+					// like any other stale order so the client re-fetches.
+					return errInvalidShelfOrder
 				}
 			}
 			return nil
 		}); err != nil {
+			if errors.Is(err, errInvalidShelfOrder) {
+				invalid()
+				return
+			}
 			GetLogger().Error("reorderShelves transaction failed for list %d: %v", body.ListID, err)
 			errorJSON(w, http.StatusInternalServerError, "failed to reorder shelves")
 			return
@@ -470,12 +554,21 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 
 			// Increment or create target
 			var target ItemShelf
-			if err := tx.Where("item_id = ? AND shelf_id = ?", body.ItemID, body.TargetShelfID).First(&target).Error; err == nil {
+			lookupErr := tx.Where("item_id = ? AND shelf_id = ?", body.ItemID, body.TargetShelfID).First(&target).Error
+			switch {
+			case lookupErr == nil:
 				if err := tx.Model(&target).Update("count", gorm.Expr("count + ?", qty)).Error; err != nil {
 					return err
 				}
-			} else if err := tx.Create(&ItemShelf{ItemID: body.ItemID, ShelfID: body.TargetShelfID, Count: qty}).Error; err != nil {
-				return err
+			case errors.Is(lookupErr, gorm.ErrRecordNotFound):
+				if err := tx.Create(&ItemShelf{ItemID: body.ItemID, ShelfID: body.TargetShelfID, Count: qty}).Error; err != nil {
+					return err
+				}
+			default:
+				// Not-found is the only error that means "no target row";
+				// a real DB error must abort instead of falling through to
+				// a doomed INSERT.
+				return lookupErr
 			}
 			// The target is where the item now lives — remember it so an
 			// out-of-stock restock scan lands here.
