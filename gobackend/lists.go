@@ -125,6 +125,13 @@ func handleUpdateList(db *gorm.DB) http.HandlerFunc {
 			errorJSON(w, http.StatusInternalServerError, "failed to update list")
 			return
 		}
+		if result.RowsAffected == 0 {
+			// The row vanished between the lookup and the UPDATE (concurrent
+			// delete): report 404 instead of 200 + an audit row for a list
+			// that no longer exists.
+			errorJSON(w, http.StatusNotFound, "list not found")
+			return
+		}
 		list.Name = name
 		logAudit(db, r, "list_update", "list", list.ID, name, "")
 		writeJSON(w, http.StatusOK, list)
@@ -160,10 +167,16 @@ func handleDeleteList(db *gorm.DB) http.HandlerFunc {
 		// Cascade delete in a transaction
 		userID, userName := userFromContext(r)
 		err = db.Transaction(func(tx *gorm.DB) error {
-			// Find all shelves in this list
-			var shelfIDs []uint
-			if err := tx.Model(&Shelf{}).Where("list_id = ?", id).Pluck("id", &shelfIDs).Error; err != nil {
+			// Load the shelves themselves (not just ids): the bulk DELETE
+			// below cascades them, and each needs a permanent ShelfAudit
+			// "deleted" row (matching handleDeleteShelf) inside this tx.
+			var shelves []Shelf
+			if err := tx.Where("list_id = ?", id).Find(&shelves).Error; err != nil {
 				return err
+			}
+			shelfIDs := make([]uint, len(shelves))
+			for i, s := range shelves {
+				shelfIDs[i] = s.ID
 			}
 
 			if len(shelfIDs) > 0 {
@@ -217,6 +230,19 @@ func handleDeleteList(db *gorm.DB) http.HandlerFunc {
 							return err
 						}
 					}
+				}
+			}
+
+			// Write one ShelfAudit row per shelf BEFORE the bulk DELETE,
+			// inside this transaction: the permanent audit trail must
+			// record list-cascade deletions, and a failed audit insert
+			// rolls the whole list delete back.
+			for _, s := range shelves {
+				listID := s.ListID
+				if err := tx.Create(&ShelfAudit{
+					ShelfID: s.ID, ListID: &listID, Name: s.Name, Action: "deleted",
+				}).Error; err != nil {
+					return err
 				}
 			}
 
