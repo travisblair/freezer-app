@@ -164,14 +164,33 @@ var scannerProbes = map[string]bool{
 	"/.vscode/sftp.json": true,
 }
 
+// isScannerProbe reports whether path targets a known scanner probe.
+// Exact-path lookup alone let trailing-slash variants ("/.env/") slip
+// through to the instant SPA fallback 200 instead of the tarpit, so a
+// single trailing slash is stripped before matching. The probe list and
+// the tarpit itself are unchanged.
+func isScannerProbe(path string) bool {
+	if scannerProbes[path] {
+		return true
+	}
+	trimmed := strings.TrimSuffix(path, "/")
+	return trimmed != path && scannerProbes[trimmed]
+}
+
+// tarpitWriteTimeout bounds each individual tarpit write/flush. The
+// server's global WriteTimeout would cut off the 10-minute drip, so the
+// tarpit arms its own deadline per write instead of clearing the deadline
+// entirely: a zero deadline lets a peer that stops reading block
+// Write/Flush forever and pin a tarpit slot past the documented 10-minute
+// ceiling (house rule: bounded, not infinite). 5s is ample for the 1s
+// drip cadence.
+const tarpitWriteTimeout = 5 * time.Second
+
 // serveTarpit streams a slow JSON response to waste a scanner's time.
 // Callers should check scannerProbes before invoking — this does not
 // re-check.
 func serveTarpit(w http.ResponseWriter, r *http.Request) {
-	// Override the server's global WriteTimeout (30s) — the tarpit
-	// needs its full 10-minute run.  SetWriteDeadline with a zero
-	// Time removes the deadline for this response only.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	rc := http.NewResponseController(w)
 
 	// Claim a slot. If none are free, hang the connection WITHOUT
 	// consuming a slot — a bare return would let net/http complete the
@@ -202,21 +221,25 @@ func serveTarpit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		// No streaming support (HTTP/1.0 or proxy).  Fall back to
 		// a single large JSON array — still wasteful for scanners
-		// but won't hold a connection open.
+		// but won't hold a connection open. Each write still gets a
+		// bounded deadline so a stalled reader cannot block forever.
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		for i := 0; i < 600; i++ {
-			fmt.Fprintf(w,
+			_ = rc.SetWriteDeadline(time.Now().Add(tarpitWriteTimeout))
+			if _, err := fmt.Fprintf(w,
 				`{"status":"ok","config":{"env":"production","debug":false,"version":"%d.%d.%d","node":"%s"},"timestamp":"%s"}`+"\n",
 				i/100, i%100, i,
 				r.RemoteAddr,
 				time.Now().UTC().Format(time.RFC3339Nano),
-			)
+			); err != nil {
+				return
+			}
 		}
+		_ = rc.SetWriteDeadline(time.Now().Add(tarpitWriteTimeout))
 		fmt.Fprintf(w, `{"status":"ok","complete":true}`+"\n")
 		return
 	}
@@ -246,8 +269,24 @@ func serveTarpit(w http.ResponseWriter, r *http.Request) {
 			r.RemoteAddr,
 			time.Now().UTC().Format(time.RFC3339Nano),
 		)
-		w.Write([]byte(payload))
-		flusher.Flush()
+		// Re-arm a bounded deadline before every write: the global
+		// WriteTimeout is too short for the 10-minute drip, but a zero
+		// deadline would let a non-reading peer block Write/Flush forever
+		// and pin a slot indefinitely. If the peer stalls past 5s the
+		// write/flush fails and we release the slot now.
+		_ = rc.SetWriteDeadline(time.Now().Add(tarpitWriteTimeout))
+		if _, err := w.Write([]byte(payload)); err != nil {
+			elapsed := time.Since(start).Round(time.Second)
+			GetLogger().Info("🪤 TARPIT BAILED | %s | %d chunks | %v (write: %v)",
+				r.URL.Path, chunk, elapsed, err)
+			return
+		}
+		if err := rc.Flush(); err != nil {
+			elapsed := time.Since(start).Round(time.Second)
+			GetLogger().Info("🪤 TARPIT BAILED | %s | %d chunks | %v (flush: %v)",
+				r.URL.Path, chunk, elapsed, err)
+			return
+		}
 		// Sleep for 1s, but abort immediately if client disconnects or server shuts down
 		select {
 		case <-r.Context().Done():
@@ -259,8 +298,9 @@ func serveTarpit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Graceful close — scanner thinks the transfer completed
+	_ = rc.SetWriteDeadline(time.Now().Add(tarpitWriteTimeout))
 	fmt.Fprintf(w, `{"status":"ok","complete":true}`+"\n")
-	flusher.Flush()
+	_ = rc.Flush()
 
 	elapsed := time.Since(start).Round(time.Second)
 	GetLogger().Info("🪤 TARPIT COMPLETE | %s | %d chunks | %v",
@@ -316,7 +356,11 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/auth/check", authCheckHandler(db))
-	mux.HandleFunc("POST /api/auth", authHandler(db))
+	// Login requires the same JSON Content-Type guard as every other
+	// mutation: a cross-site simple-form POST (text/plain) cannot set
+	// that header, so this blocks login CSRF; SameSite=Strict remains
+	// the real boundary.
+	mux.Handle("POST /api/auth", csrfProtect(authHandler(db)))
 	// Logout is a mutation too: it needs auth (so an attacker can't
 	// anonymously trigger it), the shared rate limiter, and CSRF
 	// protection like every other POST.
@@ -377,7 +421,7 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 		fs := http.FileServer(http.Dir(frontendDist))
 		mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Tarpit known scanner paths before anything else
-			if scannerProbes[r.URL.Path] {
+			if isScannerProbe(r.URL.Path) {
 				// clientIP() applies the trusted-proxy gate — the raw
 				// X-Forwarded-For header is attacker-controlled, so logging
 				// it as "real-ip" poisoned forensics.
