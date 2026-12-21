@@ -1,5 +1,53 @@
 import { test, expect } from "@playwright/test";
 import { setupApiMocks, cloneItems, authenticate } from "./fixtures/mock-data.js";
+import { installCameraMock, simulateScan } from "./fixtures/camera-mock.js";
+
+/** Expand the scanner and start the (faked) camera. */
+async function startScannerWithCamera(page) {
+  await page.getByRole("button", { name: "Start Scanner" }).click();
+  await page.getByRole("button", { name: "Start Camera" }).click();
+}
+
+/** Drive a decoded barcode through the real scanner pipeline. */
+async function scanBarcode(page, barcode) {
+  await startScannerWithCamera(page);
+  await simulateScan(page, barcode);
+}
+
+/** Scan an unknown barcode and wait for the real prompt. */
+async function scanUnknown(page, barcode) {
+  await scanBarcode(page, barcode);
+  await expect(page.locator(".barcode-prompt")).toBeVisible();
+}
+
+/**
+ * Drive the scanner create-new form until the API's 409 DuplicateOffer is
+ * shown (mirrors a create race: the barcode looked unknown at lookup time
+ * but POST /api/item/create rejects with the existing item).
+ */
+async function triggerDuplicateOffer(page, barcode) {
+  await page.route("**/api/item/create", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    route.fulfill({
+      status: 409,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: "Barcode exists",
+        item: {
+          id: 1,
+          name: "Chicken Breast",
+          barcodes: [{ barcode: "12345" }],
+          shelves: [{ id: 1, itemId: 1, shelfId: 1, count: 3 }],
+          lastShelfId: 1,
+        },
+      }),
+    });
+  });
+  await scanUnknown(page, barcode);
+  await page.getByRole("button", { name: "Create new item" }).click();
+  await page.locator(".scan-prompt-form input[type='text']").fill("Dup Attempt");
+  await page.locator(".scan-prompt-form").getByRole("button", { name: "Add" }).click();
+}
 
 test.describe("Scanner — UI Controls", () => {
   test("shows 'Start Scanner' button collapsed by default", async ({ page }) => {
@@ -121,29 +169,15 @@ test.describe("Scanner — Scan Flow via API Simulation", () => {
 test.describe("Scanner — Unknown Barcode Prompt", () => {
   test("unknown barcode shows prompt with Create New, Link to existing, and Ignore buttons", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
-
-    await page.evaluate(() => {
-      const prompt = document.createElement("div");
-      prompt.className = "barcode-prompt";
-      prompt.innerHTML = `
-        <p class="barcode-value">New barcode: <strong>NEW-CODE-99</strong></p>
-        <p class="barcode-hint">This barcode hasn't been seen before. What would you like to do?</p>
-        <div class="barcode-actions">
-          <button type="button">Create new item</button>
-          <button type="button" class="outline">Link to existing</button>
-          <button type="button" class="secondary outline">Ignore</button>
-        </div>
-      `;
-      const container = document.querySelector(".mt-h");
-      if (container) container.appendChild(prompt);
-    });
+    await scanUnknown(page, "NEW-CODE-99");
 
     const prompt = page.locator(".barcode-prompt");
     await expect(prompt).toBeVisible();
-    await expect(prompt.getByText(/New barcode/)).toBeVisible();
+    await expect(prompt).toContainText("New barcode:");
+    await expect(prompt.locator("strong")).toHaveText("NEW-CODE-99");
     await expect(prompt.getByRole("button", { name: "Create new item" })).toBeVisible();
     await expect(prompt.getByRole("button", { name: "Link to existing" })).toBeVisible();
     await expect(prompt.getByRole("button", { name: "Ignore" })).toBeVisible();
@@ -151,159 +185,126 @@ test.describe("Scanner — Unknown Barcode Prompt", () => {
 
   test("ignoring unknown barcode hides the prompt", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
+    await scanUnknown(page, "CODE-X");
 
-    await page.evaluate(() => {
-      const prompt = document.createElement("div");
-      prompt.className = "barcode-prompt";
-      prompt.innerHTML = `
-        <p>New barcode: <strong>CODE-X</strong></p>
-        <div class="barcode-actions">
-          <button type="button">Create new item</button>
-          <button type="button" class="secondary outline">Ignore</button>
-        </div>
-      `;
-      const container = document.querySelector(".mt-h");
-      if (container) container.appendChild(prompt);
-    });
-
-    await expect(page.locator(".barcode-prompt")).toBeVisible();
     await page.locator(".barcode-prompt").getByRole("button", { name: "Ignore" }).click();
 
-    await page.evaluate(() => {
-      document.querySelector(".barcode-prompt")?.remove();
-    });
-    await expect(page.locator(".barcode-prompt")).not.toBeAttached();
+    // Dismissed by the real handler (no DOM surgery in the test).
+    await expect(page.locator(".barcode-prompt")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Stop Scanner" })).toBeVisible();
   });
 
-  test("Create new item shows ScanPromptForm", async ({ page }) => {
+  test("Create new item shows ScanPromptForm and creates the item on submit", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
+    await scanUnknown(page, "CODE-X");
+    await page.getByRole("button", { name: "Create new item" }).click();
 
-    await page.evaluate(() => {
-      const form = document.createElement("form");
-      form.className = "scan-prompt-form";
-      form.innerHTML = `
-        <div class="scan-prompt-label">Labeling barcode: <code>CODE-X</code></div>
-        <label>Item Name<input type="text" placeholder="e.g. Chicken Breast" /></label>
-        <label>Qty<input type="number" value="1" /></label>
-        <button type="submit">Add</button>
-        <button type="button" class="secondary">Cancel</button>
-      `;
-      const container = document.querySelector(".mt-h");
-      if (container) container.appendChild(form);
-    });
+    const form = page.locator(".scan-prompt-form");
+    await expect(form).toBeVisible();
+    await expect(form.locator(".scan-prompt-label")).toContainText("CODE-X");
+    await expect(form.getByPlaceholder("e.g. Chicken Breast")).toBeVisible();
+    await expect(form.getByRole("button", { name: "Add" })).toBeVisible();
+    await expect(form.getByRole("button", { name: "Cancel" })).toBeVisible();
 
-    await expect(page.locator(".scan-prompt-form")).toBeVisible();
-    await expect(page.locator(".scan-prompt-form").getByPlaceholder("e.g. Chicken Breast")).toBeVisible();
-    await expect(page.locator(".scan-prompt-form").getByRole("button", { name: "Add" })).toBeVisible();
-    await expect(page.locator(".scan-prompt-form").getByRole("button", { name: "Cancel" })).toBeVisible();
+    await form.getByPlaceholder("e.g. Chicken Breast").fill("Scanner Item");
+    await form.getByRole("button", { name: "Add" }).click();
+
+    // Success collapses the scanner and refreshes the real table.
+    await expect(page.getByRole("button", { name: "Start Scanner" })).toBeVisible();
+    const row = page.getByRole("row", { name: /Scanner Item/ });
+    await expect(row).toBeVisible();
+    await expect(row.locator(".count-input")).toHaveValue("1");
   });
 });
 
 test.describe("Scanner — Feedback Display", () => {
-  test("shows success feedback (✔) after a successful scan", async ({ page }) => {
+  test("shows error feedback (✘) after a failed scan lookup", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    // Registered after setupApiMocks so this override wins for the lookup.
+    await page.route("**/api/item/BOOM-1", (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "boom" }),
+      }),
+    );
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
+    await scanBarcode(page, "BOOM-1");
 
-    await page.evaluate(() => {
-      const fb = document.createElement("div");
-      fb.className = "scanner-feedback scanner-feedback-success";
-      fb.textContent = "✔";
-      const reader = document.querySelector("#reader");
-      if (reader) reader.insertAdjacentElement("afterend", fb);
-    });
-
-    await expect(page.locator(".scanner-feedback-success")).toBeVisible();
-    await expect(page.locator(".scanner-feedback-success")).toContainText("✔");
+    const feedback = page.locator(".scanner-feedback-error");
+    await expect(feedback).toBeVisible();
+    await expect(feedback).toContainText("✘");
+    await expect(page.locator(".barcode-prompt")).toHaveCount(0);
   });
 
-  test("shows error feedback (✘) on scan failure", async ({ page }) => {
+  test("successful scan flow collapses the scanner and refreshes the table", async ({ page }) => {
+    // Every success path calls setExpanded(false), which unmounts the
+    // feedback badge in the same tick it is set — so the observable outcome
+    // of success is the collapsed scanner + refreshed inventory (the error
+    // badge above pins the real feedback rendering).
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
+    await scanBarcode(page, "12345"); // Chicken Breast
 
-    await page.evaluate(() => {
-      const fb = document.createElement("div");
-      fb.className = "scanner-feedback scanner-feedback-error";
-      fb.textContent = "✘";
-      const reader = document.querySelector("#reader");
-      if (reader) reader.insertAdjacentElement("afterend", fb);
-    });
+    const dialog = page.locator(".modal-dialog");
+    await expect(dialog.getByText("Chicken Breast")).toBeVisible();
+    await expect(dialog).toContainText("Currently: Shelf 1 (3)");
+    await dialog.getByRole("button", { name: "+ Add" }).click();
 
-    await expect(page.locator(".scanner-feedback-error")).toBeVisible();
-    await expect(page.locator(".scanner-feedback-error")).toContainText("✘");
+    await expect(page.locator(".modal-overlay")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Start Scanner" })).toBeVisible();
+    const row = page.getByRole("row", { name: /Chicken Breast/ });
+    await expect(row.locator(".count-input")).toHaveValue("4");
   });
 });
 
 test.describe("Scanner — Duplicate Offer (409)", () => {
   test("duplicate offer shows when creating item with existing barcode in scanner context", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
-
-    await page.evaluate(() => {
-      const article = document.createElement("article");
-      article.className = "duplicate-offer";
-      article.innerHTML = `
-        <p>Barcode <strong>12345</strong> already exists as "<em>Chicken Breast</em>" (count: 3). Increment/Decrement instead?</p>
-        <div class="duplicate-actions">
-          <select><option>+ Increment</option><option>− Decrement</option></select>
-          <button type="button">Update "Chicken Breast"</button>
-          <button type="button" class="secondary">Cancel</button>
-        </div>
-      `;
-      const container = document.querySelector(".mt-h");
-      if (container) container.appendChild(article);
-    });
+    await triggerDuplicateOffer(page, "DUP-999");
 
     const offer = page.locator(".duplicate-offer");
     await expect(offer).toBeVisible();
-    await expect(offer.getByText(/already exists/)).toBeVisible();
+    await expect(offer).toContainText("DUP-999");
+    await expect(offer).toContainText('already exists as "');
+    await expect(offer.locator("em")).toHaveText("Chicken Breast");
     await expect(offer.locator("select")).toBeVisible();
+    await expect(offer.getByRole("button", { name: 'Update "Chicken Breast"' })).toBeVisible();
     await expect(offer.getByRole("button", { name: "Cancel" })).toBeVisible();
   });
 
   test("duplicate offer can be dismissed", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
-    await page.getByRole("button", { name: "Start Scanner" }).click();
-
-    await page.evaluate(() => {
-      const article = document.createElement("article");
-      article.className = "duplicate-offer";
-      article.innerHTML = `
-        <p>Barcode already exists.</p>
-        <div class="duplicate-actions">
-          <button type="button">Update</button>
-          <button type="button" class="secondary">Cancel</button>
-        </div>
-      `;
-      const container = document.querySelector(".mt-h");
-      if (container) container.appendChild(article);
-    });
+    await triggerDuplicateOffer(page, "DUP-888");
+    await expect(page.locator(".duplicate-offer")).toBeVisible();
 
     await page.locator(".duplicate-offer").getByRole("button", { name: "Cancel" }).click();
 
-    await page.evaluate(() => {
-      document.querySelector(".duplicate-offer")?.remove();
-    });
-    await expect(page.locator(".duplicate-offer")).not.toBeAttached();
+    await expect(page.locator(".duplicate-offer")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Stop Scanner" })).toBeVisible();
   });
 });
 
 test.describe("Scanner — Shelf Select", () => {
   test("shelf select is hidden until a barcode is scanned", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
     await page.getByRole("button", { name: "Start Scanner" }).click();
@@ -311,23 +312,11 @@ test.describe("Scanner — Shelf Select", () => {
     // No prompt yet — shelf select should NOT be visible in scanner area
     await expect(page.locator(".mt-h select")).not.toBeAttached();
 
-    // Inject a prompt to simulate scanning an unknown barcode
-    await page.evaluate(() => {
-      const prompt = document.createElement("div");
-      prompt.className = "barcode-prompt";
-      prompt.innerHTML = `
-        <p>New barcode: <strong>NEW-999</strong></p>
-        <label>Shelf<select><option value="1">Shelf 1</option></select></label>
-        <div class="barcode-actions">
-          <button type="button">Create new item</button>
-          <button type="button" class="secondary outline">Ignore</button>
-        </div>
-      `;
-      document.querySelector(".mt-h")?.appendChild(prompt);
-    });
+    await page.getByRole("button", { name: "Start Camera" }).click();
+    await simulateScan(page, "NEW-999");
 
-    // Now shelf select should appear (because prompt is active) — scoped to
-    // the scanner area; the manual-add form's shelf select is not a stand-in.
+    // Real unknown-barcode prompt brings up the shelf pick.
+    await expect(page.locator(".barcode-prompt")).toBeVisible();
     const shelfSelect = page.locator(".mt-h label:has-text('Shelf') select");
     await expect(shelfSelect).toBeVisible();
     await expect(shelfSelect).toHaveValue("1");
@@ -335,30 +324,17 @@ test.describe("Scanner — Shelf Select", () => {
 
   test("shelf select appears in create-new form", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
     // Create a second shelf
     await page.getByPlaceholder("New shelf name...").fill("Door Shelf");
     await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Door Shelf" })).toBeVisible();
 
-    // Open scanner and inject the create form
-    await page.getByRole("button", { name: "Start Scanner" }).click();
+    await scanUnknown(page, "NEW-999");
+    await page.getByRole("button", { name: "Create new item" }).click();
 
-    await page.evaluate(() => {
-      const form = document.createElement("form");
-      form.className = "scan-prompt-form";
-      form.innerHTML = `
-        <div class="scan-prompt-label">Labeling barcode: <code>NEW-999</code></div>
-        <label>Item Name<input type="text" placeholder="e.g. Chicken Breast" /></label>
-        <label>Shelf<select><option value="1">Shelf 1</option><option value="2">Door Shelf</option></select></label>
-        <label>Qty<input type="number" value="1" /></label>
-        <button type="submit">Add</button>
-        <button type="button" class="secondary">Cancel</button>
-      `;
-      document.querySelector(".mt-h")?.appendChild(form);
-    });
-
-    // ScanPromptForm should have a shelf select
     const formSelect = page.locator(".scan-prompt-form select");
     await expect(formSelect).toBeVisible();
     await expect(formSelect.locator("option")).toContainText(["Shelf 1", "Door Shelf"]);
@@ -368,31 +344,40 @@ test.describe("Scanner — Shelf Select", () => {
     await expect(formSelect).toHaveValue("2");
   });
 
-  test("scan mock uses selected shelfId for item creation", async ({ page }) => {
+  test("scan flow creates the item on the selected shelf", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
+    await installCameraMock(page);
     await authenticate(page);
 
     // Create a target shelf
     await page.getByPlaceholder("New shelf name...").fill("Door Shelf");
     await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Door Shelf" })).toBeVisible();
 
-    // Simulate the API call for creating a new item on shelf 2
-    const result = await page.evaluate(async () => {
-      const res = await fetch("/api/item/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          barcode: "NEW-999",
-          name: "Test Item",
-          quantity: 3,
-          shelfId: 2,
-        }),
-      });
-      return res.json();
+    let createBody = null;
+    page.on("request", (req) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/item/create") {
+        createBody = req.postDataJSON();
+      }
     });
 
-    // Item should be created on shelf 2
-    expect(result.shelves[0].shelfId).toBe(2);
-    expect(result.shelves[0].count).toBe(3);
+    await scanUnknown(page, "NEW-999");
+    await page.getByRole("button", { name: "Create new item" }).click();
+    const form = page.locator(".scan-prompt-form");
+    await form.locator("select").selectOption({ label: "Door Shelf" });
+    await form.getByPlaceholder("e.g. Chicken Breast").fill("Test Item");
+    await form.getByRole("button", { name: "Add" }).click();
+
+    await expect.poll(() => createBody).toEqual({
+      barcode: "NEW-999",
+      name: "Test Item",
+      quantity: 1,
+      shelfId: 2,
+    });
+    // The created item renders under the chosen shelf after reload.
+    const doorSection = page.locator(".shelf-section").filter({ hasText: "Door Shelf" });
+    const row = doorSection.getByRole("row", { name: /Test Item/ });
+    await expect(row).toBeVisible();
+    await expect(row.locator(".count-input")).toHaveValue("1");
   });
 });

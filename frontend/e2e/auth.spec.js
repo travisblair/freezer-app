@@ -68,4 +68,68 @@ test.describe("Auth Flow (Email + Password)", () => {
     await expect(page.getByText("Sign in to continue.")).not.toBeVisible();
     await expect(page.getByText("Inventory")).toBeVisible();
   });
+
+  test("Sign In disables while the auth request is in flight and sends one request", async ({ page }) => {
+    await setupApiMocks(page);
+    await page.unroute("**/api/auth/check");
+    await page.route("**/api/auth/check", (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: false }),
+      });
+    });
+
+    // Hold POST /api/auth so the in-flight state is observable. `mode`
+    // switches from the compatibility probe below to the real held request.
+    let mode = "probe";
+    let authRequests = 0;
+    let releaseAuth;
+    const held = new Promise((resolve) => { releaseAuth = resolve; });
+    await page.route("**/api/auth", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      if (mode === "probe") {
+        return route.fulfill({
+          status: 429,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "Too many attempts. Try again later." }),
+        });
+      }
+      authRequests++;
+      await held;
+      await route.fallback();
+    });
+
+    await page.goto("/");
+    await page.getByPlaceholder("you@example.com").fill("test@test.com");
+    await page.getByPlaceholder("Enter password...").fill("test");
+    const signIn = page.getByRole("button", { name: "Sign In" });
+
+    // The busy guard + status-specific auth errors land together in the
+    // wave-4 app slice (fix/1214-app), which is not merged into this branch
+    // yet. On the wave-3 tree a 429 still renders "Connection failed"; once
+    // the slice merges that probe passes and the full busy assertions below
+    // run (a later busy-guard regression fails, it does not skip).
+    await signIn.click();
+    await expect(page.locator(".auth-error")).toBeVisible();
+    const probeText = (await page.locator(".auth-error").textContent()) || "";
+    test.skip(
+      probeText === "Connection failed",
+      "AuthForm busy guard arrives with the wave-4 app slice (fix/1214-app), not merged into this branch yet",
+    );
+
+    mode = "hold";
+    // Two clicks in the same tick must collapse into one request: the busy
+    // guard stops the same-tick duplicate and the button disables while the
+    // request is in flight (a double-click used to create two sessions).
+    await signIn.evaluate((btn) => { btn.click(); btn.click(); });
+    await expect(signIn).toBeDisabled();
+    await expect.poll(() => authRequests).toBeGreaterThan(0);
+    await page.waitForTimeout(150);
+    expect(authRequests).toBe(1);
+
+    releaseAuth();
+    await expect(page.getByText("Sign in to continue.")).not.toBeVisible();
+    await expect(page.getByRole("button", { name: "Manually add" })).toBeVisible();
+  });
 });

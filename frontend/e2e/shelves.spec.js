@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { setupApiMocks, cloneItems, authenticate } from "./fixtures/mock-data.js";
+import { clickKebabItem } from "./fixtures/kebab-helpers.js";
 
 test.describe("Shelf Management", () => {
   test("creates a new shelf", async ({ page }) => {
@@ -57,6 +58,37 @@ test.describe("Shelf Management", () => {
     await expect(page.locator(".shelf-header").filter({ hasText: "Temp Shelf" })).not.toBeAttached();
   });
 
+  test("deleting a shelf merges its item counts into Shelf 1 once", async ({ page }) => {
+    await setupApiMocks(page, cloneItems());
+    await authenticate(page);
+
+    await page.getByPlaceholder("New shelf name...").fill("Temp Shelf");
+    await page.getByRole("button", { name: "+ Add Shelf" }).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Temp Shelf" })).toBeVisible();
+
+    // Move 1 of Chicken Breast's 3 units onto Temp Shelf (Shelf 1 = 2, Temp = 1).
+    const row = page.getByRole("row", { name: /Chicken Breast/ });
+    await clickKebabItem(row, "Move");
+    const dialog = page.locator(".modal-overlay");
+    await dialog.getByLabel("To shelf").selectOption({ label: "Temp Shelf" });
+    await dialog.getByLabel("Quantity").fill("1");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.locator(".modal-overlay")).toHaveCount(0);
+
+    const tempSection = page.locator(".shelf-section").filter({ hasText: "Temp Shelf" });
+    await expect(tempSection.getByRole("row", { name: /Chicken Breast/ }).locator(".count-input")).toHaveValue("1");
+    const shelf1 = page.locator(".shelf-section").filter({ hasText: "Shelf 1" });
+    await expect(shelf1.getByRole("row", { name: /Chicken Breast/ }).locator(".count-input")).toHaveValue("2");
+
+    // Delete Temp Shelf → counts merge back: 2 + 1 = 3 (the old fixture
+    // double-added the moved row and produced 4).
+    const tempHeader = page.locator(".shelf-header").filter({ hasText: "Temp Shelf" });
+    await tempHeader.locator("button").nth(1).click();
+    await expect(page.locator(".shelf-header").filter({ hasText: "Temp Shelf" })).toHaveCount(0);
+    await expect(shelf1.getByRole("row", { name: /Chicken Breast/ }).locator(".count-input")).toHaveValue("3");
+    await expect(page.getByRole("row", { name: /Chicken Breast/ })).toHaveCount(1);
+  });
+
   test("cannot delete Shelf 1", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     await authenticate(page);
@@ -86,21 +118,19 @@ test.describe("Shelf Management", () => {
     const shelvesBefore = await page.evaluate(() =>
       fetch("/api/shelves?listId=1").then((r) => r.json()),
     );
-    const byId = new Map(shelvesBefore.map((s) => [s.id, s]));
 
     let reorderBody = null;
+    // Spy only: capture the wire body then fall through to the fixture's
+    // POST /api/shelves/reorder route (registered by setupApiMocks). This
+    // pins that the shared fixture itself handles reorder rather than the
+    // old spec-local workaround that hid the missing mock.
     // Anchored (negative lookbehind + $): a double-prefixed
     // /api/api/shelves/reorder must NOT be swallowed mid-string by this
     // mock — it must fall through so the spec fails loudly instead.
     await page.route(/(?<!\/api)\/api\/shelves\/reorder$/, async (route) => {
       if (route.request().method() !== "POST") return route.fallback();
       reorderBody = route.request().postDataJSON();
-      const reordered = reorderBody.shelfIds.map((id) => byId.get(id)).filter(Boolean);
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(reordered),
-      });
+      await route.fallback();
     });
 
     // Initial display order is the API order: Shelf 1, then Door Shelf.
@@ -130,6 +160,15 @@ test.describe("Shelf Management", () => {
     await expect.poll(() => reorderBody).not.toBeNull();
     expect(reorderBody.listId).toBe(1);
     expect(reorderBody.shelfIds).toEqual([shelvesBefore[1].id, shelvesBefore[0].id]);
+
+    // (c) the shared fixture persisted the new order (GET reflects it)
+    await expect.poll(() =>
+      page.evaluate(() =>
+        fetch("/api/shelves?listId=1")
+          .then((r) => r.json())
+          .then((list) => list.map((s) => s.name)),
+      ),
+    ).toEqual(["Door Shelf", "Shelf 1"]);
   });
 
   test.fixme("shelf filter dropdown works", async ({ page }) => {

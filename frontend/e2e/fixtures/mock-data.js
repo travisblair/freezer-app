@@ -15,26 +15,33 @@ const LISTS = [
 let nextShelfId = 2;
 let nextItemShelfId = 100;
 
-// ITEMS use the shelves array model matching ItemShelf[]
+// ITEMS use the shelves array model matching ItemShelf[]. lastShelfId is the
+// backend's remembered placement shelf (present on real items; used to place
+// out-of-stock items that have zero ItemShelf rows).
 const ITEMS = [
-  { id: 1, name: "Chicken Breast", barcodes: [{ barcode: "12345" }, { barcode: "12346" }] },
-  { id: 2, name: "Frozen Peas", barcodes: [] },
-  { id: 3, name: "Ice Cream", barcodes: [{ barcode: "67890" }] },
-  { id: 4, name: "Salmon Fillet", barcodes: [{ barcode: "11111" }] },
+  { id: 1, name: "Chicken Breast", barcodes: [{ barcode: "12345" }, { barcode: "12346" }], lastShelfId: 1 },
+  { id: 2, name: "Frozen Peas", barcodes: [], lastShelfId: 1 },
+  { id: 3, name: "Ice Cream", barcodes: [{ barcode: "67890" }], lastShelfId: 1 },
+  { id: 4, name: "Salmon Fillet", barcodes: [{ barcode: "11111" }], lastShelfId: 1 },
 ];
 
-// ItemShelf entries (linking items to shelves with counts)
+// ItemShelf entries (linking items to shelves with counts). Out-of-stock
+// items like Ice Cream have NO row: the real backend deletes ItemShelf rows
+// at count 0, and GET /api/items?showOutOfStock=true returns them rowless.
 const ITEM_SHELVES = [
   { id: 1, itemId: 1, shelfId: 1, count: 3 },
   { id: 2, itemId: 2, shelfId: 1, count: 5 },
-  { id: 3, itemId: 3, shelfId: 1, count: 0 },
-  { id: 4, itemId: 4, shelfId: 1, count: 2 },
+  { id: 3, itemId: 4, shelfId: 1, count: 2 },
 ];
 
-// Helper: attach shelves data to an item
+// Helper: attach shelves data to an item. Mirrors the Go model's
+// `json:"shelves,omitempty"`: rowless items omit the shelves key entirely.
 const withShelves = (item) => {
   const shelves = ITEM_SHELVES.filter((is) => is.itemId === item.id);
-  return { ...item, shelves: shelves.map((s) => ({ ...s })) };
+  const out = { ...item };
+  if (shelves.length > 0) out.shelves = shelves.map((s) => ({ ...s }));
+  else delete out.shelves;
+  return out;
 };
 
 // Helper: total count across all shelves for an item
@@ -77,18 +84,24 @@ function escapeCsv(val) {
 export async function setupApiMocks(page, initialItems = null) {
   const dbItems = initialItems ?? cloneItems();
 
-  // Reset mutable state
+  // Reset mutable state (LISTS included — list CRUD mutates it and leaked
+  // across tests in the same worker otherwise, breaking single-list h1
+  // assertions in later specs).
   SHELVES.length = 1;
   SHELVES[0] = { id: 1, name: "Shelf 1", listId: 1 };
+  LISTS.length = 1;
+  LISTS[0] = { id: 1, name: "Freezer" };
   nextShelfId = 2;
   nextItemShelfId = 100;
   ITEM_SHELVES.length = 0;
   ITEM_SHELVES.push(
     { id: 1, itemId: 1, shelfId: 1, count: 3 },
     { id: 2, itemId: 2, shelfId: 1, count: 5 },
-    { id: 3, itemId: 3, shelfId: 1, count: 0 },
-    { id: 4, itemId: 4, shelfId: 1, count: 2 },
+    { id: 3, itemId: 4, shelfId: 1, count: 2 },
   );
+  // Per-test server-side notification watermark state (GET returns null
+  // until the frontend PUTs a timestamp).
+  let notifLastRead = null;
 
   let nextId = Math.max(0, ...dbItems.map((i) => i.id)) + 1;
 
@@ -106,6 +119,52 @@ export async function setupApiMocks(page, initialItems = null) {
   // whose 401 {"error":"Unauthorized"} fires freezer:auth-required and
   // re-locks the gate mid-test (AuthForm takes over the page).
   await page.route("**/api/notifications**", (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    // GET/PUT /api/notifications/last_read — per-user server-side watermark
+    // (wave-4 app slice). Handled here because the catch-all glob above also
+    // matches the sub-path; without this branch the watermark GET would get
+    // [] instead of {lastRead} and break the notification bell.
+    if (url.pathname.endsWith("/notifications/last_read")) {
+      if (method === "GET") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ lastRead: notifLastRead }),
+        });
+      }
+      if (method === "PUT") {
+        let body;
+        try {
+          body = route.request().postDataJSON();
+        } catch {
+          return route.fulfill({
+            status: 400,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "invalid JSON" }),
+          });
+        }
+        const raw = body && typeof body.lastRead === "string" ? body.lastRead.trim() : "";
+        const isRfc3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(raw);
+        if (!raw) {
+          return route.fulfill({
+            status: 400,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "lastRead is required" }),
+          });
+        }
+        if (!isRfc3339 || Number.isNaN(Date.parse(raw))) {
+          return route.fulfill({
+            status: 400,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "lastRead must be an RFC3339 timestamp" }),
+          });
+        }
+        notifLastRead = new Date(raw).toISOString();
+        return route.fulfill({ status: 204, body: "" });
+      }
+      return route.fallback();
+    }
     route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -220,6 +279,18 @@ export async function setupApiMocks(page, initialItems = null) {
     let is = ITEM_SHELVES.find(
       (s) => s.itemId === item.id && s.shelfId === targetShelfId,
     );
+    // Mirror the real API's strictness: over-decrement is a 409, not a
+    // silent clamp (a clamping mock could never expose UI 409 handling).
+    // Check BEFORE creating a row so a failed decrement leaves no ghost row.
+    if (delta < 0 && (!is || is.count + delta < 0)) {
+      return route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: `insufficient count: requested ${-delta}, available ${is ? is.count : 0}`,
+        }),
+      });
+    }
     if (!is) {
       is = {
         id: nextItemShelfId++,
@@ -229,18 +300,14 @@ export async function setupApiMocks(page, initialItems = null) {
       };
       ITEM_SHELVES.push(is);
     }
-    // Mirror the real API's strictness: over-decrement is a 409, not a
-    // silent clamp (a clamping mock could never expose UI 409 handling).
-    if (delta < 0 && is.count + delta < 0) {
-      return route.fulfill({
-        status: 409,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: `insufficient count: requested ${-delta}, available ${is.count}`,
-        }),
-      });
-    }
     is.count = is.count + delta;
+    // The backend deletes zero-count rows; leaving one creates an impossible
+    // zero-row shape that masks out-of-stock rendering bugs.
+    if (is.count === 0) {
+      const idx = ITEM_SHELVES.indexOf(is);
+      if (idx !== -1) ITEM_SHELVES.splice(idx, 1);
+    }
+    item.lastShelfId = targetShelfId;
 
     route.fulfill({
       status: 200,
@@ -314,6 +381,7 @@ export async function setupApiMocks(page, initialItems = null) {
       ITEM_SHELVES.push(is);
     }
     is.count += body.quantity;
+    item.lastShelfId = body.shelfId;
 
     route.fulfill({
       status: 200,
@@ -362,13 +430,14 @@ export async function setupApiMocks(page, initialItems = null) {
     }
 
     const barcodes = body.barcode ? [{ barcode: body.barcode.trim() }] : [];
-    const item = { id: nextId++, name: body.name.trim(), barcodes };
+    const shelfId = body.shelfId || 1;
+    const item = { id: nextId++, name: body.name.trim(), barcodes, lastShelfId: shelfId };
     dbItems.push(item);
 
     const newIs = {
       id: nextItemShelfId++,
       itemId: item.id,
-      shelfId: body.shelfId || 1,
+      shelfId,
       count: body.quantity,
     };
     ITEM_SHELVES.push(newIs);
@@ -464,13 +533,17 @@ export async function setupApiMocks(page, initialItems = null) {
         body: JSON.stringify({ error: "too many ids" }),
       });
     }
-    let deleted = 0;
-    for (const is of ITEM_SHELVES) {
+    // Backend zeroes counts then deletes zero-count rows; count DISTINCT
+    // items that actually had stock. Leave no ghost zero rows behind.
+    const deletedItems = new Set();
+    for (let j = ITEM_SHELVES.length - 1; j >= 0; j--) {
+      const is = ITEM_SHELVES[j];
       if (ids.includes(is.itemId)) {
-        is.count = 0;
-        deleted++;
+        if (is.count > 0) deletedItems.add(is.itemId);
+        ITEM_SHELVES.splice(j, 1);
       }
     }
+    const deleted = deletedItems.size;
     route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -490,8 +563,9 @@ export async function setupApiMocks(page, initialItems = null) {
         body: JSON.stringify({ error: "Not found" }),
       });
     }
-    for (const is of ITEM_SHELVES) {
-      if (is.itemId === item.id) is.count = 0;
+    // Zero counts then delete the zero rows (same invariant as the backend).
+    for (let j = ITEM_SHELVES.length - 1; j >= 0; j--) {
+      if (ITEM_SHELVES[j].itemId === item.id) ITEM_SHELVES.splice(j, 1);
     }
     route.fulfill({
       status: 200,
@@ -525,9 +599,55 @@ export async function setupApiMocks(page, initialItems = null) {
   });
 
   // ── Shelves ─────────────────────────────────────────────────────────
+  // The glob **/api/shelves** also matches /api/shelves/reorder, so the
+  // reorder contract is handled explicitly before the create-shelf branch
+  // (otherwise reorder bodies have no `name` and fail with 400 Invalid name).
   await page.route("**/api/shelves**", (route) => {
-    if (route.request().method() === "GET") {
-      const url = new URL(route.request().url());
+    const method = route.request().method();
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/shelves/reorder")) {
+      if (method !== "POST") return route.fallback();
+      return (async () => {
+        let body;
+        try {
+          body = route.request().postDataJSON();
+        } catch {
+          body = null;
+        }
+        const invalid = () =>
+          route.fulfill({
+            status: 400,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "invalid shelf order" }),
+          });
+        if (!body || !body.listId || !Array.isArray(body.shelfIds) || body.shelfIds.length === 0) {
+          return invalid();
+        }
+        // Mirror the backend: payload must be an exact permutation of the
+        // list's shelves, and the response is the list re-fetched in the new
+        // position order.
+        const listShelves = SHELVES.filter((s) => s.listId === body.listId);
+        if (
+          body.shelfIds.length !== listShelves.length ||
+          new Set(body.shelfIds).size !== body.shelfIds.length ||
+          !body.shelfIds.every((id) => listShelves.some((s) => s.id === id))
+        ) {
+          return invalid();
+        }
+        const ordered = body.shelfIds.map((id) => listShelves.find((s) => s.id === id));
+        // GET /api/shelves returns SHELVES in array order, so rebuild it
+        // with this list's shelves in the requested order.
+        const others = SHELVES.filter((s) => s.listId !== body.listId);
+        SHELVES.length = 0;
+        SHELVES.push(...others, ...ordered);
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(ordered),
+        });
+      })();
+    }
+    if (method === "GET") {
       const listId = url.searchParams.get("listId");
       let results = SHELVES;
       if (listId) results = SHELVES.filter((s) => s.listId === Number(listId));
@@ -536,7 +656,7 @@ export async function setupApiMocks(page, initialItems = null) {
         contentType: "application/json",
         body: JSON.stringify(results),
       });
-    } else if (route.request().method() === "POST") {
+    } else if (method === "POST") {
       const body = route.request().postDataJSON();
       if (!body.name || body.name.trim() === "" || body.name.length > 100) {
         return route.fulfill({
@@ -584,52 +704,26 @@ export async function setupApiMocks(page, initialItems = null) {
           body: JSON.stringify({ error: "cannot delete the default shelf" }),
         });
       }
-      // Move items to Shelf 1
-      for (const is of ITEM_SHELVES) {
-        if (is.shelfId === id) {
-          const existing = ITEM_SHELVES.find(
-            (s) => s.itemId === is.itemId && s.shelfId === 1,
-          );
-          if (existing) {
-            existing.count += is.count;
-          } else {
-            is.shelfId = 1;
-          }
+      // Merge this shelf's rows into Shelf 1 ONCE. Snapshot the rows and
+      // remove each after merging (or re-home it) so the same counts can
+      // never be added twice (the old two-pass loop double-added when the
+      // item already had a Shelf 1 row). Mirrors backend shelves.go.
+      const movingRows = ITEM_SHELVES.filter((is) => is.shelfId === id);
+      for (const is of movingRows) {
+        const existing = ITEM_SHELVES.find(
+          (s) => s.itemId === is.itemId && s.shelfId === 1,
+        );
+        if (existing) {
+          existing.count += is.count;
+          ITEM_SHELVES.splice(ITEM_SHELVES.indexOf(is), 1);
+        } else {
+          is.shelfId = 1;
         }
+        const item = dbItems.find((i) => i.id === is.itemId);
+        if (item) item.lastShelfId = 1;
       }
-      // Remove if moved to existing (marked by keeping ref)
-      for (let j = ITEM_SHELVES.length - 1; j >= 0; j--) {
-        if (
-          ITEM_SHELVES[j].shelfId === id ||
-          (ITEM_SHELVES[j].shelfId === 1 &&
-            ITEM_SHELVES.filter(
-              (s) => s.itemId === ITEM_SHELVES[j].itemId && s.shelfId === id,
-            ).length > 0)
-        ) {
-          // Actually, simpler: just delete shelf and update items on it
-        }
-      }
-      // Simplify: just delete the shelf
       const idx = SHELVES.findIndex((s) => s.id === id);
       if (idx !== -1) SHELVES.splice(idx, 1);
-      // Move items to Shelf 1
-      for (const is of ITEM_SHELVES) {
-        if (is.shelfId === id) {
-          const existing = ITEM_SHELVES.find(
-            (s) => s.itemId === is.itemId && s.shelfId === 1,
-          );
-          if (existing) {
-            existing.count += is.count;
-          } else {
-            is.id = nextItemShelfId++;
-            is.shelfId = 1;
-          }
-        }
-      }
-      // Remove stale ItemShelf rows for deleted shelf
-      for (let j = ITEM_SHELVES.length - 1; j >= 0; j--) {
-        if (ITEM_SHELVES[j].shelfId === id) ITEM_SHELVES.splice(j, 1);
-      }
       route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -662,6 +756,10 @@ export async function setupApiMocks(page, initialItems = null) {
         });
       }
       is.count = body.count;
+      // Backend remembers the shelf on every set-count write (before the
+      // row may be deleted at 0).
+      const owner = dbItems.find((i) => i.id === is.itemId);
+      if (owner) owner.lastShelfId = is.shelfId;
       if (body.count === 0) {
         // Real backend DELETES zero-count rows (no ghosts).
         const idx = ITEM_SHELVES.indexOf(is);
@@ -711,6 +809,11 @@ export async function setupApiMocks(page, initialItems = null) {
     }
     const qty = quantity;
     source.count -= qty;
+    // Backend deletes a source row emptied by the move.
+    if (source.count === 0) {
+      const idx = ITEM_SHELVES.indexOf(source);
+      if (idx !== -1) ITEM_SHELVES.splice(idx, 1);
+    }
 
     const target = ITEM_SHELVES.find(
       (s) => s.itemId === itemId && s.shelfId === targetShelfId,
@@ -725,6 +828,8 @@ export async function setupApiMocks(page, initialItems = null) {
         count: qty,
       });
     }
+    const movedItem = dbItems.find((i) => i.id === itemId);
+    if (movedItem) movedItem.lastShelfId = targetShelfId;
     route.fulfill({
       status: 200,
       contentType: "application/json",
