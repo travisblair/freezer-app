@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@solidjs/testing-library";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent } from "@solidjs/testing-library";
 import BulkMoveModal from "./BulkMoveModal";
 import type { BulkMoveItemData } from "./BulkMoveModal";
 import type { Shelf, List } from "../types";
@@ -14,7 +14,11 @@ vi.mock("../api", () => ({
 // Mock store
 vi.mock("../store", () => ({
   bumpItemsVersion: vi.fn(),
+  flashStatus: vi.fn(),
 }));
+
+import { api } from "../api";
+import { bumpItemsVersion, flashStatus } from "../store";
 
 const mockShelves: Shelf[] = [
   { id: 1, name: "Shelf 1", listId: 1 },
@@ -39,6 +43,23 @@ const defaultProps = {
   onDone: vi.fn(),
   onCancel: vi.fn(),
 };
+
+/** Deferred promise so tests can hold the in-flight move open. */
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flush() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
 
 describe("BulkMoveModal", () => {
   it("renders title with item count", () => {
@@ -76,7 +97,7 @@ describe("BulkMoveModal", () => {
     expect(options).toContain("3");
   });
 
-  it("includes shelf in target options when items have different sources", () => {
+  it("excludes EVERY source shelf from target options when items have different sources", () => {
     const mixedItems: BulkMoveItemData[] = [
       { itemId: 1, name: "Beef", sourceShelfId: 1, sourceShelfName: "Shelf 1", count: 2 },
       { itemId: 2, name: "Pork", sourceShelfId: 2, sourceShelfName: "Shelf 2", count: 4 },
@@ -86,9 +107,10 @@ describe("BulkMoveModal", () => {
     ));
     const select = screen.getByRole("combobox") as HTMLSelectElement;
     const options = Array.from(select.options).map((o) => o.value);
-    // Since not ALL items are from the same shelf, all shelves should appear
-    expect(options).toContain("1");
-    expect(options).toContain("2");
+    // Both source shelves are excluded: picking either would fail mid-loop
+    // with "source and target shelf must be different".
+    expect(options).not.toContain("1");
+    expect(options).not.toContain("2");
     expect(options).toContain("3");
   });
 
@@ -119,6 +141,15 @@ describe("BulkMoveModal", () => {
     expect(inputs[0].max).toBe(String(mockItems[0].count));
   });
 
+  it("clamps typed quantity to the item's available count", () => {
+    render(() => <BulkMoveModal {...defaultProps} />);
+    const inputs = screen.getAllByRole("spinbutton") as HTMLInputElement[];
+    fireEvent.input(inputs[0], { target: { value: "99" } });
+    expect(inputs[0].value).toBe("3");
+    fireEvent.input(inputs[0], { target: { value: "0" } });
+    expect(inputs[0].value).toBe("1");
+  });
+
   it("has Cancel and Move All buttons", () => {
     render(() => <BulkMoveModal {...defaultProps} />);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
@@ -130,5 +161,112 @@ describe("BulkMoveModal", () => {
     render(() => <BulkMoveModal {...defaultProps} onCancel={onCancel} />);
     screen.getByRole("button", { name: "Cancel" }).click();
     expect(onCancel).toHaveBeenCalledOnce();
+  });
+
+  it("disables Move All with a reason when every shelf is a source", () => {
+    render(() => (
+      <BulkMoveModal
+        {...defaultProps}
+        allShelves={[mockShelves[0]]}
+      />
+    ));
+    expect(
+      screen.getByRole("button", { name: "Move All" }) as HTMLButtonElement
+    ).toHaveProperty("disabled", true);
+    expect(screen.getByRole("alert").textContent).toContain("No shelf");
+  });
+});
+
+describe("BulkMoveModal submit guard + partial failure (H4 / F10)", () => {
+  beforeEach(() => {
+    vi.mocked(api.moveItem).mockReset();
+    vi.mocked(bumpItemsVersion).mockClear();
+    vi.mocked(flashStatus).mockClear();
+  });
+
+  it("two rapid Move All clicks send each move exactly once", async () => {
+    const req = deferred<{ moved: number }>();
+    vi.mocked(api.moveItem).mockReturnValue(req.promise);
+    const onDone = vi.fn();
+    render(() => <BulkMoveModal {...defaultProps} onDone={onDone} />);
+
+    const btn = screen.getByRole("button", { name: "Move All" }) as HTMLButtonElement;
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    await flush();
+
+    // Guard held: only the first item's request started.
+    expect(api.moveItem).toHaveBeenCalledTimes(1);
+    expect(api.moveItem).toHaveBeenCalledWith(1, 1, 2, 3);
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute("aria-busy")).toBe("true");
+    expect(onDone).not.toHaveBeenCalled();
+
+    req.resolve({ moved: 3 });
+    await flush();
+    await flush();
+
+    // Each item moved exactly once (2 items total), not twice.
+    expect(api.moveItem).toHaveBeenCalledTimes(2);
+    expect(bumpItemsVersion).toHaveBeenCalledOnce();
+    expect(onDone).toHaveBeenCalledOnce();
+  });
+
+  it("stops at first failure, reports partial progress, and retry does not re-move completed items", async () => {
+    vi.mocked(api.moveItem)
+      .mockResolvedValueOnce({ moved: 3 })
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Insufficient stock"), {
+          status: 409,
+          error: "Insufficient stock",
+        })
+      )
+      .mockResolvedValueOnce({ moved: 5 });
+    const onDone = vi.fn();
+    render(() => <BulkMoveModal {...defaultProps} onDone={onDone} />);
+
+    const btn = screen.getByRole("button", { name: "Move All" }) as HTMLButtonElement;
+    fireEvent.click(btn);
+    await flush();
+
+    // First item moved, second failed, loop stopped there.
+    expect(api.moveItem).toHaveBeenCalledTimes(2);
+    expect(onDone).not.toHaveBeenCalled();
+    // Table reconciles the one item that did move server-side.
+    expect(bumpItemsVersion).toHaveBeenCalledOnce();
+    // User sees partial progress + the real error, and can retry.
+    const msg = vi.mocked(flashStatus).mock.calls[0][0];
+    expect(msg).toContain("Moved 1 of 2");
+    expect(msg).toContain("Insufficient stock");
+    expect(btn.disabled).toBe(false);
+
+    fireEvent.click(btn);
+    await flush();
+
+    // Retry moved ONLY the failed item (id 2), never item 1 again.
+    expect(api.moveItem).toHaveBeenCalledTimes(3);
+    expect(api.moveItem).toHaveBeenLastCalledWith(2, 1, 2, 5);
+    expect(onDone).toHaveBeenCalledOnce();
+  });
+
+  it("re-enables Move All when the first request fails (nothing moved)", async () => {
+    vi.mocked(api.moveItem).mockRejectedValueOnce(
+      Object.assign(new Error("Item not found"), {
+        status: 404,
+        error: "Item not found",
+      })
+    );
+    const onDone = vi.fn();
+    render(() => <BulkMoveModal {...defaultProps} onDone={onDone} />);
+
+    const btn = screen.getByRole("button", { name: "Move All" }) as HTMLButtonElement;
+    fireEvent.click(btn);
+    await flush();
+
+    expect(api.moveItem).toHaveBeenCalledTimes(1);
+    expect(flashStatus).toHaveBeenCalledWith("Item not found");
+    expect(bumpItemsVersion).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(btn.disabled).toBe(false);
   });
 });
