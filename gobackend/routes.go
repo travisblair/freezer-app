@@ -413,6 +413,10 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 
 	// Notification endpoints
 	mux.Handle("GET /api/notifications", requireAuth(db, http.HandlerFunc(handleNotifications(db))))
+	// Per-user notification read watermark (server-side source of truth).
+	// Parent glue: handlers live in notifications.go (1214-notif-log wave).
+	mux.Handle("GET /api/notifications/last_read", requireAuth(db, http.HandlerFunc(handleGetNotificationLastRead(db))))
+	mux.Handle("PUT /api/notifications/last_read", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handlePutNotificationLastRead(db))))))
 
 	// Serve static frontend build (SPA fallback).
 	// Scanner probes for .env, .git, wp-admin etc. get the tarpit.
