@@ -33,6 +33,19 @@ export function useItemSearch(): ItemSearchControls {
   const [allShelves, setAllShelves] = createSignal<Shelf[]>([]);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Monotonic request id for the stale-response guard: overlapping loads
+  // (fast search keystrokes, itemsVersion bumps) used to let the LAST
+  // response to ARRIVE win — a slow older request could clobber newer
+  // results and flip loading off while a newer request was still in
+  // flight. Every subordinate fetch (shelves/lists/allShelves) is guarded
+  // by the same id so a superseded load cannot overwrite the current
+  // list's shelves or lists either.
+  let loadSeq = 0;
+  // Seq of the non-silent load that currently owns the "Loading..."
+  // spinner, or null. Tracks ownership so a stale non-silent load releases
+  // the spinner it started (F21) without clearing a newer load's spinner.
+  let spinnerOwner: number | null = null;
+
   function handleSearchInput(e: InputEvent) {
     const target = e.target as HTMLInputElement;
     setSearchQuery(target.value);
@@ -42,12 +55,17 @@ export function useItemSearch(): ItemSearchControls {
     }, SEARCH_DEBOUNCE_MS);
   }
 
-  async function loadShelves() {
+  async function loadShelves(seq = loadSeq) {
     try {
       const data = await api.getShelves(currentListId());
+      if (seq !== loadSeq) return; // superseded load — drop its shelves
       setShelves(data);
     } catch (err) {
+      if (seq !== loadSeq) return;
       if (import.meta.env.DEV) console.error("Failed to load shelves", err);
+      // Production users need to know the shelf list failed rather than
+      // seeing stale/empty sections with no explanation.
+      flashStatus("Failed to load shelves");
     }
   }
 
@@ -74,22 +92,28 @@ export function useItemSearch(): ItemSearchControls {
     });
   }
 
-  async function loadAllShelves() {
+  async function loadAllShelves(seq = loadSeq) {
     try {
       const data = await api.allShelves();
+      if (seq !== loadSeq) return; // superseded load — drop its shelves
       setAllShelves(data);
     } catch (err) {
+      if (seq !== loadSeq) return;
       if (import.meta.env.DEV) console.error("Failed to load all shelves", err);
+      flashStatus("Failed to load all shelves");
     }
   }
 
-  async function loadLists() {
+  async function loadLists(seq = loadSeq) {
     try {
       const data = await api.getLists();
+      if (seq !== loadSeq) return; // superseded load — drop its lists
       setListsLocal(data);
       setLists(data);
     } catch (err) {
+      if (seq !== loadSeq) return;
       if (import.meta.env.DEV) console.error("Failed to load lists", err);
+      flashStatus("Failed to load lists");
     }
   }
 
@@ -99,18 +123,6 @@ export function useItemSearch(): ItemSearchControls {
     if (debounceTimer) clearTimeout(debounceTimer);
   }
 
-  // Monotonic request id for the stale-response guard: overlapping loads
-  // (fast search keystrokes, itemsVersion bumps) used to let the LAST
-  // response to ARRIVE win — a slow older request could clobber newer
-  // results and flip loading off while a newer request was still in
-  // flight.
-  let loadSeq = 0;
-  // Set while a non-silent (spinner-owning) load is in flight. If a silent
-  // reload supersedes it, the silent load must clear the spinner when it
-  // settles — the superseded first request bails on the stale-seq check
-  // below and would otherwise leave loading stuck true forever.
-  let spinnerPending = false;
-
   // Reloads are silent by default: only the very first paint shows the
   // "Loading..." spinner. Background refreshes (count edits, search,
   // mutations) must not unmount/reflow the table — that was the count-edit
@@ -119,28 +131,49 @@ export function useItemSearch(): ItemSearchControls {
     const seq = ++loadSeq;
     const silent = opts?.silent !== false;
     if (!silent) {
-      spinnerPending = true;
+      spinnerOwner = seq;
       setLoading(true);
     }
     try {
       const [itemData] = await Promise.all([
         api.getItems(showOutOfStock(), debouncedSearch()),
-        Promise.all([loadShelves(), loadLists(), loadAllShelves()]),
+        Promise.all([loadShelves(seq), loadLists(seq), loadAllShelves(seq)]),
       ]);
-      if (seq !== loadSeq) return; // superseded by a newer request
+      if (seq !== loadSeq) {
+        releaseStaleSpinner(seq);
+        return; // superseded by a newer request
+      }
       setItems(itemData);
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq) {
+        releaseStaleSpinner(seq);
+        return;
+      }
       // A 500 here used to leave a stale/empty table with zero feedback
       // (the offline banner only catches network rejections). Surface it.
       if (import.meta.env.DEV) console.error("Failed to load items", err);
       flashStatus("Failed to load items");
     }
     if (seq === loadSeq) {
-      if (!silent || spinnerPending) {
-        spinnerPending = false;
+      // A silent load that superseded a still-pending spinner-owning load
+      // clears that spinner when it settles — the stale owner returns on
+      // its own stale path and may never reach here.
+      if (spinnerOwner === seq || (silent && spinnerOwner !== null)) {
+        spinnerOwner = null;
         setLoading(false);
       }
+    }
+  }
+
+  function releaseStaleSpinner(seq: number) {
+    // A superseded non-silent load owns the spinner until its response
+    // arrives. Without clearing it here, invalidateLoads() (count tap)
+    // during the mount load left loading() stuck true until another
+    // load happened to settle (F21). Only the owner clears it — a newer
+    // non-silent load may already own the spinner.
+    if (spinnerOwner === seq) {
+      spinnerOwner = null;
+      setLoading(false);
     }
   }
 
