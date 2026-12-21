@@ -55,6 +55,13 @@ func (c *alertConfig) enabled() bool {
 
 // ── Send alert ──────────────────────────────────────────────────────────
 
+// Timeouts are package-level vars (not consts) so tests can shorten the
+// session deadline without waiting 30s for the greeting-timeout regression.
+var (
+	alertDialTimeout    = 15 * time.Second
+	alertSessionTimeout = 30 * time.Second
+)
+
 // trySendAlert attempts one email alert with a hard deadline. net/smtp has
 // no built-in timeout, and a stalled SMTP session (Pi WiFi flaking after
 // power loss) must never hang the caller indefinitely.
@@ -72,21 +79,26 @@ func trySendAlert(subject, body string) error {
 
 	GetLogger().Info("Sending alert: %s", subject)
 
-	const dialTimeout = 15 * time.Second
-	const sessionTimeout = 30 * time.Second
-
-	dialer := &net.Dialer{Timeout: dialTimeout}
+	dialer := &net.Dialer{Timeout: alertDialTimeout}
 	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
+	// Arm the session deadline BEFORE smtp.NewClient: NewClient
+	// immediately reads the server's 220 greeting (textproto ReadResponse),
+	// while the dial timeout only bounds TCP connect. A peer that accepts
+	// the connection but never sends the banner would otherwise block
+	// NewClient forever with no deadline armed.
+	_ = conn.SetDeadline(time.Now().Add(alertSessionTimeout))
 	client, err := smtp.NewClient(conn, cfg.host)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("smtp client: %w", err)
 	}
 	defer client.Close()
-	_ = conn.SetDeadline(time.Now().Add(sessionTimeout))
+	// Re-arm from now that the greeting is read so the rest of the
+	// session gets the full window.
+	_ = conn.SetDeadline(time.Now().Add(alertSessionTimeout))
 	// Upgrade to TLS when the server offers it (smtp.SendMail does this
 	// automatically; the manual rewrite dropped it, which made
 	// smtp.PlainAuth refuse to send credentials — "unencrypted
@@ -132,17 +144,29 @@ func sendAlert(subject, body string) {
 // associating after a power loss, and a one-shot attempt loses the most
 // forensically valuable alert. Never blocks the caller.
 func sendAlertWithRetry(subject, body string) {
-	go func() {
-		delays := []time.Duration{0, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second}
-		for i, d := range delays {
-			if i > 0 {
-				time.Sleep(d)
-			}
-			if err := trySendAlert(subject, body); err == nil {
-				return
-			}
+	go sendAlertRetryLoop(subject, body, trySendAlert, time.Sleep, GetLogger())
+}
+
+// sendAlertRetryLoop is the synchronous retry loop, split out of the
+// goroutine so tests can inject send/sleep and a capturing logger. Every
+// failed attempt is logged with its attempt number and error, and total
+// failure gets a final error line: the old loop discarded err entirely, so
+// a lost crash alert left only "Sending alert" INFO lines and no signal.
+func sendAlertRetryLoop(subject, body string, send func(string, string) error, sleep func(time.Duration), logger *AppLogger) {
+	delays := []time.Duration{0, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second}
+	var lastErr error
+	for i, d := range delays {
+		if i > 0 {
+			sleep(d)
 		}
-	}()
+		err := send(subject, body)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		logger.Error("alert attempt %d/%d failed (%s): %v", i+1, len(delays), subject, err)
+	}
+	logger.Error("alert send failed after %d attempts (%s): %v", len(delays), subject, lastErr)
 }
 
 // ── Crash detection on startup ──────────────────────────────────────────
@@ -154,6 +178,20 @@ func markerPath() string {
 	execDir, _ := os.Getwd()
 	return filepath.Join(execDir, "data", ".freezer-app-clean-stop")
 }
+
+// ensureMarkerDir creates the directory that will hold a marker/sentinel
+// file. Both live under <cwd>/data, but nothing creates that directory
+// before CheckCrashOnStartup runs — OpenDB creates its own DB dir later
+// and DB_PATH may point elsewhere entirely. Without this, a fresh install's
+// first WriteFile fails with ENOENT and crash tracking silently loses state.
+func ensureMarkerDir(path string) error {
+	return os.MkdirAll(filepath.Dir(path), 0755)
+}
+
+// sendCrashAlert is the sender invoked by CheckCrashOnStartup; a package
+// var so tests can assert the crash-vs-suppressed decision without a live
+// SMTP server or the background retry goroutine.
+var sendCrashAlert = sendAlertWithRetry
 
 // firstBootPath returns the path to a sentinel written once on the very
 // first boot, so a fresh install doesn't send a false "crash" alert.
@@ -168,15 +206,24 @@ func firstBootPath() string {
 // If the marker exists, the previous run shut down cleanly.
 func CheckCrashOnStartup() {
 	marker := markerPath()
+	// Ensure the marker's directory exists before the consume path: on a
+	// fresh install nothing has created cwd/data yet (OpenDB runs later).
+	if err := ensureMarkerDir(marker); err != nil {
+		GetLogger().Error("failed to create crash-marker directory: %v", err)
+	}
 	markerExisted := false
 	if _, err := os.Stat(marker); err == nil {
-		markerExisted = true
 		// Consume the marker UNCONDITIONALLY — even when alerts are
 		// disabled. The old code early-returned before removing it, so a
 		// stale marker from an alerts-disabled boot suppressed a genuine
 		// crash alert on a later alerts-enabled boot.
 		if err := os.Remove(marker); err != nil {
+			// Fail closed: a marker we could not remove must NOT suppress
+			// the crash alert — a persistent removal failure would hide
+			// every crash forever. Treat the previous run as not clean.
 			GetLogger().Error("failed to remove clean-stop marker: %v", err)
+		} else {
+			markerExisted = true
 		}
 	} else if !os.IsNotExist(err) {
 		GetLogger().Error("clean-stop marker check failed: %v", err)
@@ -192,8 +239,12 @@ func CheckCrashOnStartup() {
 
 	// Marker absent. First-ever boot (no sentinel yet) is not a crash —
 	// write the sentinel and stay quiet.
-	if _, err := os.Stat(firstBootPath()); os.IsNotExist(err) {
-		if err := os.WriteFile(firstBootPath(), []byte("initialized"), 0644); err != nil {
+	sentinel := firstBootPath()
+	if _, err := os.Stat(sentinel); os.IsNotExist(err) {
+		if err := ensureMarkerDir(sentinel); err != nil {
+			GetLogger().Error("failed to create first-boot sentinel directory: %v", err)
+		}
+		if err := os.WriteFile(sentinel, []byte("initialized"), 0644); err != nil {
 			GetLogger().Error("failed to write first-boot sentinel: %v", err)
 		}
 		return
@@ -220,14 +271,18 @@ func CheckCrashOnStartup() {
 	// Retry with backoff in the background — at boot the Pi's WiFi is often
 	// still associating after a power loss, and the crash alert is the most
 	// forensically valuable one. Never blocks startup.
-	sendAlertWithRetry("\u26d1 Freezer-app recovered", body)
+	sendCrashAlert("\u26d1 Freezer-app recovered", body)
 }
 
 // WriteCleanShutdown creates a clean-stop marker, signaling a clean exit.
 // CheckCrashOnStartup reads this on next boot to determine if the previous
 // run shut down gracefully.
 func WriteCleanShutdown() {
-	if err := os.WriteFile(markerPath(), []byte("clean-stop"), 0644); err != nil {
+	path := markerPath()
+	if err := ensureMarkerDir(path); err != nil {
+		GetLogger().Error("failed to create clean-stop marker directory: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("clean-stop"), 0644); err != nil {
 		GetLogger().Error("failed to write clean-stop marker: %v", err)
 	}
 }

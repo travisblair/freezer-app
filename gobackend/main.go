@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +32,14 @@ func main() {
 
 	// Initialize the structured logger first — everything else uses it.
 	logger := GetLogger()
+
+	// Crash detection reads/writes <cwd>/data (clean-stop marker and
+	// first-boot sentinel), but nothing created that directory before
+	// CheckCrashOnStartup — OpenDB only creates its own DB directory
+	// afterwards, and DB_PATH may point elsewhere. Create it up front.
+	if err := ensureMarkerDir(markerPath()); err != nil {
+		logger.Error("failed to create crash-marker directory: %v", err)
+	}
 
 	// Check if the previous run crashed (missing clean-shutdown marker).
 	// Sends an alert if so.
@@ -139,13 +148,29 @@ func main() {
 	}()
 
 	// Wait for termination signal or server error
+	var serverFailure error
 	select {
 	case <-shutdownCtx.Done():
 		logger.Info("Shutdown signal received, shutting down gracefully...")
 	case err := <-serverErr:
+		serverFailure = err
 		logger.Error("Server stopped unexpectedly: %v (shutting down)", err)
 	}
 
+	if code := finishShutdown(srv, sqlDB, serverFailure, logger); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// finishShutdown performs the graceful cleanup after the main select and
+// returns the process exit code. A signal-driven shutdown is clean: write
+// the clean-stop marker and return 0. A server failure (bind/startup
+// error) is a failed boot: skip the marker so the next start treats it as
+// a crash and raises the alert, and return non-zero so systemd
+// Restart=on-failure actually restarts the service. The old code fell
+// through on ListenAndServe errors to exit 0 with a clean-stop marker,
+// which both suppressed restarts and suppressed crash alerting.
+func finishShutdown(srv *http.Server, sqlDB *sql.DB, serverFailure error, logger *AppLogger) int {
 	// Notify systemd we're stopping
 	notifyWatchdog("STOPPING=1")
 
@@ -163,6 +188,13 @@ func main() {
 		}
 	}
 
+	if serverFailure != nil {
+		logger.Error("Startup failed: %v — exiting non-zero without clean-stop marker", serverFailure)
+		// Close log file (also stops rotation goroutine)
+		logger.Close()
+		return 1
+	}
+
 	// Write clean-shutdown marker so next startup knows this was intentional
 	WriteCleanShutdown()
 
@@ -170,6 +202,7 @@ func main() {
 	logger.Close()
 
 	logger.Info("Server stopped.")
+	return 0
 }
 
 // recoveryMiddleware catches panics in any handler and returns 500.
@@ -181,7 +214,9 @@ func recoveryMiddleware(next http.Handler) http.Handler {
 			if rec := recover(); rec != nil {
 				logger.Error("PANIC RECOVERED | %s %s | remote=%s | UA=%s | panic=%v\n%s",
 					r.Method, r.URL.Path, r.RemoteAddr, truncate(r.UserAgent(), 100), rec, debug.Stack())
-				http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+				// JSON via writeJSON so Content-Type matches the body —
+				// http.Error advertised text/plain for a JSON-looking blob.
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 			}
 		}()
 		next.ServeHTTP(w, r)
@@ -376,10 +411,15 @@ func hashPasswordCmd() {
 // about this code path.
 func newHTTPServer(port string, handler http.Handler, shutdownCtx context.Context) *http.Server {
 	return &http.Server{
-		Addr:         ":" + port,
-		Handler:      handler,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		Addr:        ":" + port,
+		Handler:     handler,
+		ReadTimeout: 10 * time.Second,
+		// The auth progressive-delay tiers sleep up to 60s inside the
+		// handler before writing their response. net/http arms WriteTimeout
+		// before the handler runs, so 30s expired mid-sleep and the
+		// highest-tier auth responses were never delivered. 70s covers the
+		// 60s delay tier plus headroom for bcrypt/DB work.
+		WriteTimeout: 70 * time.Second,
 		IdleTimeout:  60 * time.Second,
 		// Pi Zero W has limited file descriptors; limit idle conns
 		MaxHeaderBytes: 1 << 16, // 64KB
