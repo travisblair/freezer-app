@@ -11,6 +11,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// ErrItemNotFound distinguishes "the item vanished between the pre-tx
+// lookup and the transaction" from gorm.ErrRecordNotFound for a missing
+// shelf inside the same transaction — both surface as ErrRecordNotFound.
+var ErrItemNotFound = errors.New("item not found")
+
 // ── Lookup by barcode ─────────────────────────────────────────────────
 
 // handleLookupBarcode responds with { found: true/false, item? }.
@@ -70,6 +75,11 @@ func handleListItems(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
+		// Deliberately no JOIN against item_shelves: an out-of-stock item
+		// has zero ItemShelf rows (rows are deleted at count 0), so an
+		// inner join would drop exactly the items showOutOfStock=true
+		// must include. The filter below hides them only when the caller
+		// did not ask for out-of-stock items.
 		tx := db.Preload("Barcodes").Preload("Shelves", orderedShelves()).Order("name ASC")
 
 		if search != "" {
@@ -210,6 +220,18 @@ func handleScan(db *gorm.DB) http.HandlerFunc {
 		}
 
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			// Re-verify the item inside the tx: the pre-tx lookup may be
+			// stale if a concurrent hard delete or list delete removed
+			// the item before BEGIN. Without this, findOrCreateShelfRow
+			// inserts a dangling item_id (FK failure -> 500, or an
+			// orphan row when foreign_keys is off).
+			var live Item
+			if err := tx.First(&live, item.ID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrItemNotFound
+				}
+				return err
+			}
 			if err := tx.First(&targetShelf, targetShelfID).Error; err != nil {
 				return err
 			}
@@ -236,6 +258,10 @@ func handleScan(db *gorm.DB) http.HandlerFunc {
 			// stock (zero rows), a restock scan lands it back on this shelf.
 			return tx.Model(&Item{}).Where("id = ?", item.ID).Update("last_shelf_id", targetShelfID).Error
 		}); err != nil {
+			if errors.Is(err, ErrItemNotFound) {
+				errorJSON(w, http.StatusNotFound, "item not found")
+				return
+			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				errorJSON(w, http.StatusBadRequest, "shelf does not exist")
 				return
@@ -317,6 +343,18 @@ func handleRestock(db *gorm.DB) http.HandlerFunc {
 		// a shelf that no longer existed.
 		var targetShelf Shelf
 		err := db.Transaction(func(tx *gorm.DB) error {
+			// Re-verify the item inside the tx: the pre-tx lookup may be
+			// stale if a concurrent hard delete or list delete removed
+			// the item before BEGIN, which would make findOrCreateShelfRow
+			// insert a dangling item_id (FK failure -> 500, or an orphan
+			// row when foreign_keys is off).
+			var live Item
+			if err := tx.First(&live, body.ItemID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrItemNotFound
+				}
+				return err
+			}
 			if err := tx.First(&targetShelf, body.ShelfID).Error; err != nil {
 				return err
 			}
@@ -331,6 +369,10 @@ func handleRestock(db *gorm.DB) http.HandlerFunc {
 			return tx.Model(&Item{}).Where("id = ?", item.ID).Update("last_shelf_id", body.ShelfID).Error
 		})
 		if err != nil {
+			if errors.Is(err, ErrItemNotFound) {
+				errorJSON(w, http.StatusNotFound, "item not found")
+				return
+			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				errorJSON(w, http.StatusBadRequest, "shelf does not exist")
 				return
@@ -540,13 +582,17 @@ func handleLinkBarcode(db *gorm.DB) http.HandlerFunc {
 			errorJSON(w, http.StatusInternalServerError, "failed to link barcode")
 			return
 		}
+		// Audit BEFORE the post-commit reload — same ordering as handleScan/
+		// handleRestock: if the reload fails, the mutation has already
+		// committed and must still be audited. item.Name is already loaded
+		// inside the transaction.
+		logAudit(db, r, "link_barcode", "item", item.ID, item.Name,
+			auditDetails(map[string]any{"barcode": barcode}))
 		if err := db.Preload("Barcodes").Preload("Shelves", orderedShelves()).First(&item, item.ID).Error; err != nil {
 			GetLogger().Error("failed to reload item %d after linkBarcode: %v", item.ID, err)
 			errorJSON(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
-		logAudit(db, r, "link_barcode", "item", item.ID, item.Name,
-			auditDetails(map[string]any{"barcode": barcode}))
 		writeJSON(w, http.StatusOK, item)
 	}
 }
@@ -598,11 +644,24 @@ func handleUpdateItem(db *gorm.DB) http.HandlerFunc {
 			errorJSON(w, http.StatusInternalServerError, "failed to update item")
 			return
 		}
+		if result.RowsAffected == 0 {
+			// The pre-lookup saw the row, but a concurrent hard/list delete
+			// removed it before the UPDATE landed: report 404 instead of
+			// 200 + an audit row for a nonexistent item.
+			errorJSON(w, http.StatusNotFound, "item not found")
+			return
+		}
+		// Audit BEFORE the post-commit reload — same ordering as handleScan/
+		// handleRestock: the rename has committed, so it must be audited even
+		// if the reload below fails.
+		logAudit(db, r, "update", "item", item.ID, name, auditDetails(map[string]any{"name": name}))
 		if err := db.Preload("Barcodes").Preload("Shelves", orderedShelves()).First(&item, id).Error; err != nil {
 			GetLogger().Error("failed to reload item %d after update: %v", id, err)
-			item.Name = name // at least return the name we just set
+			// Never return 200 with the stale pre-update snapshot: the
+			// mutation committed but the response cannot represent it.
+			errorJSON(w, http.StatusInternalServerError, "internal server error")
+			return
 		}
-		logAudit(db, r, "update", "item", item.ID, item.Name, auditDetails(map[string]any{"name": name}))
 		writeJSON(w, http.StatusOK, item)
 	}
 }
@@ -628,13 +687,23 @@ func handleBulkDelete(db *gorm.DB) http.HandlerFunc {
 		}
 		var deleted int64
 		err := db.Transaction(func(tx *gorm.DB) error {
-			result := tx.Model(&ItemShelf{}).
-				Where("item_id IN ?", body.IDs).
-				Update("count", 0)
-			if result.Error != nil {
-				return result.Error
+			// Count DISTINCT items that actually had stock zeroed, not
+			// ItemShelf rows (an item on two shelves is one deleted item)
+			// and not requested ids (absent/already-empty ids are not
+			// deleted).
+			var zeroedItemIDs []uint
+			if err := tx.Model(&ItemShelf{}).
+				Distinct("item_id").
+				Where("item_id IN ? AND count > 0", body.IDs).
+				Pluck("item_id", &zeroedItemIDs).Error; err != nil {
+				return err
 			}
-			deleted = result.RowsAffected
+			deleted = int64(len(zeroedItemIDs))
+			if err := tx.Model(&ItemShelf{}).
+				Where("item_id IN ?", body.IDs).
+				Update("count", 0).Error; err != nil {
+				return err
+			}
 			// Consistent with scan/setCount/moveItem: zero-count rows are
 			// DELETED, not left as ghosts that resurface as phantom zero-count
 			// shelf entries (the Aug 2026 phantom-row class).
@@ -646,7 +715,7 @@ func handleBulkDelete(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		logAudit(db, r, "delete", "item", 0, fmt.Sprintf("%d items", len(body.IDs)),
+		logAudit(db, r, "delete", "item", 0, fmt.Sprintf("%d items", deleted),
 			auditDetails(map[string]any{"ids": body.IDs}))
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -724,9 +793,23 @@ func handleHardDelete(db *gorm.DB) http.HandlerFunc {
 			if err := tx.Where("item_id = ?", id).Delete(&ItemBarcode{}).Error; err != nil {
 				return err
 			}
-			return tx.Delete(&item).Error
+			result := tx.Delete(&item)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				// A concurrent hard delete or list delete won the race
+				// after the pre-lookup: return 404 instead of 200 plus a
+				// duplicate hard_delete audit row for a nonexistent item.
+				return gorm.ErrRecordNotFound
+			}
+			return nil
 		})
 		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				errorJSON(w, http.StatusNotFound, "item not found")
+				return
+			}
 			errorJSON(w, http.StatusInternalServerError, "delete failed")
 			return
 		}
