@@ -1,10 +1,10 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render } from "@solidjs/testing-library";
 import { useItemSearch } from "./useItemSearch";
 import type { ItemSearchControls } from "./useItemSearch";
 import { api } from "../api";
 import { items, setItems, statusMessage, setStatusMessage } from "../store";
-import type { Item, Shelf } from "../types";
+import type { Item, Shelf, List } from "../types";
 
 // Mock api module — silence network calls
 vi.mock("../api", () => ({
@@ -26,6 +26,16 @@ function TestHarness(props: { onHook: (c: ItemSearchControls) => void }) {
 }
 
 describe("useItemSearch", () => {
+  beforeEach(() => {
+    setItems([]);
+    setStatusMessage(null);
+    vi.mocked(api.getItems).mockReset().mockResolvedValue([]);
+    vi.mocked(api.getShelves).mockReset().mockResolvedValue([]);
+    vi.mocked(api.allShelves).mockReset().mockResolvedValue([]);
+    vi.mocked(api.getLists).mockReset().mockResolvedValue([]);
+    vi.mocked(api.reorderShelves).mockReset().mockResolvedValue([]);
+  });
+
   describe("clearSearch", () => {
     it("is a function returned in hook controls", async () => {
       let hook: ItemSearchControls | null = null;
@@ -171,6 +181,109 @@ describe("useItemSearch", () => {
       resolveFirst([{ id: 9, name: "Stale" } as Item]);
       await new Promise((r) => setTimeout(r, 0));
       expect(items()).toEqual([]);
+      // The invalidated mount load owned the spinner; its stale exit must
+      // release it instead of leaving "Loading..." stuck true.
+      expect(hook!.loading()).toBe(false);
+    });
+  });
+
+  describe("stale shelves/lists responses", () => {
+    it("drops an older shelves response that lands after a newer load", async () => {
+      let resolveOld!: (v: Shelf[]) => void;
+      let resolveNew!: (v: Shelf[]) => void;
+      const oldReq = new Promise<Shelf[]>((res) => { resolveOld = res; });
+      const newReq = new Promise<Shelf[]>((res) => { resolveNew = res; });
+      vi.mocked(api.getShelves)
+        .mockImplementationOnce(() => oldReq)
+        .mockImplementationOnce(() => newReq);
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      // Mount load (#1) is waiting on oldReq; start load #2.
+      const p2 = hook!.loadItems();
+      resolveNew([{ id: 3, name: "New Shelf", listId: 1 }]);
+      await p2;
+      await vi.waitFor(() => expect(hook!.shelves().map(s => s.id)).toEqual([3]));
+
+      resolveOld([{ id: 2, name: "Old Shelf", listId: 1 }]);
+      await new Promise((r) => setTimeout(r, 0));
+      await Promise.resolve();
+      expect(hook!.shelves().map(s => s.id)).toEqual([3]);
+    });
+
+    it("drops older lists and allShelves responses from a superseded load", async () => {
+      let resolveOldLists!: (v: List[]) => void;
+      let resolveNewLists!: (v: List[]) => void;
+      const oldLists = new Promise<List[]>((res) => { resolveOldLists = res; });
+      const newLists = new Promise<List[]>((res) => { resolveNewLists = res; });
+      vi.mocked(api.getLists)
+        .mockImplementationOnce(() => oldLists)
+        .mockImplementationOnce(() => newLists);
+
+      let resolveOldAll!: (v: Shelf[]) => void;
+      let resolveNewAll!: (v: Shelf[]) => void;
+      const oldAll = new Promise<Shelf[]>((res) => { resolveOldAll = res; });
+      const newAll = new Promise<Shelf[]>((res) => { resolveNewAll = res; });
+      vi.mocked(api.allShelves)
+        .mockImplementationOnce(() => oldAll)
+        .mockImplementationOnce(() => newAll);
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      const p2 = hook!.loadItems();
+      resolveNewLists([{ id: 1, name: "New List" }]);
+      resolveNewAll([{ id: 9, name: "New Shelf", listId: 1 }]);
+      await p2;
+      await vi.waitFor(() => {
+        expect(hook!.lists().map(l => l.name)).toEqual(["New List"]);
+        expect(hook!.allShelves().map(s => s.id)).toEqual([9]);
+      });
+
+      resolveOldLists([{ id: 1, name: "Old List" }]);
+      resolveOldAll([{ id: 8, name: "Old Shelf", listId: 1 }]);
+      await new Promise((r) => setTimeout(r, 0));
+      await Promise.resolve();
+      expect(hook!.lists().map(l => l.name)).toEqual(["New List"]);
+      expect(hook!.allShelves().map(s => s.id)).toEqual([9]);
+    });
+  });
+
+  describe("shelf/list fetch failures", () => {
+    it("surfaces a shelves fetch failure instead of staying silent", async () => {
+      vi.mocked(api.getShelves).mockRejectedValueOnce(new Error("500"));
+      vi.mocked(api.getItems).mockResolvedValue([{ id: 1, name: "Milk" } as Item]);
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      await vi.waitFor(() => expect(statusMessage()?.text).toBe("Failed to load shelves"));
+      // Items still load even when only the shelf fetch failed.
+      await vi.waitFor(() => expect(items()).toEqual([{ id: 1, name: "Milk" }]));
+    });
+
+    it("surfaces a lists fetch failure", async () => {
+      vi.mocked(api.getLists).mockRejectedValueOnce(new Error("500"));
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      await vi.waitFor(() => expect(statusMessage()?.text).toBe("Failed to load lists"));
+    });
+
+    it("surfaces an allShelves fetch failure", async () => {
+      vi.mocked(api.allShelves).mockRejectedValueOnce(new Error("500"));
+
+      let hook: ItemSearchControls | null = null;
+      render(() => <TestHarness onHook={(c) => { hook = c; }} />);
+      await vi.waitFor(() => expect(hook).not.toBeNull());
+
+      await vi.waitFor(() => expect(statusMessage()?.text).toBe("Failed to load all shelves"));
     });
   });
 

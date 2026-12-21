@@ -25,11 +25,20 @@ type ShelfMap = Map<number, Map<number, number>>;
 type ShelfRow = { item: Item; count: number };
 
 /** itemId -> (shelfId -> count), built from the store on each call. */
-function smap(): ShelfMap {
+function smap(fallbackShelfId: number): ShelfMap {
   const m: ShelfMap = new Map();
   for (const item of items()) {
     const im = new Map<number, number>();
     if (item.shelves) for (const s of item.shelves) im.set(s.shelfId, s.count);
+    // Real out-of-stock items have zero ItemShelf rows (the backend deletes
+    // count-0 rows), so they arrive with an empty shelves array. When the
+    // user opted into out-of-stock items, place them on their remembered
+    // shelf (or the list's first shelf) at count 0 so the shelf section
+    // still renders them — muted, with Restore reachable. They stay hidden
+    // when the toggle is off.
+    if (im.size === 0 && showOutOfStock()) {
+      im.set(item.lastShelfId || fallbackShelfId, 0);
+    }
     m.set(item.id, im);
   }
   return m;
@@ -50,6 +59,12 @@ function getItems(shelfId: number | null, sm: ShelfMap): ShelfRow[] {
     }
   }
   return r;
+}
+
+/** Whether an out-of-stock row has a Restore path: a shelf row to bump or a
+ *  barcode to scan back in. Without either, the kebab entry is hidden. */
+function canRestore(item: Item): boolean {
+  return (item.shelves?.length ?? 0) > 0 || (item.barcodes?.length ?? 0) > 0;
 }
 
 interface ShelfSectionProps {
@@ -132,16 +147,16 @@ function ShelfSection(props: ShelfSectionProps) {
               {({ item, count }) => {
               const oos = count === 0;
               const rowKey = item.id * 10000 + props.shelf.id;
+              // A rowless out-of-stock placement has no ItemShelf row to
+              // PATCH: its count editor is disabled (Restore is the path).
+              const countRowId = item.shelves?.find(s => s.shelfId === props.shelf.id)?.id ?? 0;
               return (
                 <tr class={oos ? "deleted-row" : ""}>
                   <td class="cell-sm"><input type="checkbox" checked={selectedSet().has(item.id)} onChange={() => toggleSelect(item.id)} /></td>
                   <td>{item.name}{oos && <span class="deleted-tag">(out of stock)</span>}</td>
                   <td class="cell-sm count-cell">
-                    <div class="count-editor" data-shelf-id={(() => {
-                      const is = item.shelves?.find(s => s.shelfId === props.shelf.id);
-                      return is?.id ?? 0;
-                    })()}>
-                      <button type="button" class="count-btn count-minus" onClick={e => {
+                    <div class="count-editor" data-shelf-id={countRowId}>
+                      <button type="button" class="count-btn count-minus" disabled={countRowId === 0} onClick={e => {
                         const div = (e.target as HTMLElement).closest(".count-editor")!;
                         const input = div.querySelector("input")!;
                         const sid = Number(div.getAttribute("data-shelf-id"));
@@ -154,6 +169,7 @@ function ShelfSection(props: ShelfSectionProps) {
                         min="0" max="9999"
                         value={count}
                         class="count-input"
+                        disabled={countRowId === 0}
                         onChange={e => {
                           const input = e.target as HTMLInputElement;
                           const div = input.closest(".count-editor")!;
@@ -163,7 +179,7 @@ function ShelfSection(props: ShelfSectionProps) {
                           props.onUpdateCount(sid, v);
                         }}
                       />
-                      <button type="button" class="count-btn count-plus" onClick={e => {
+                      <button type="button" class="count-btn count-plus" disabled={countRowId === 0} onClick={e => {
                         const div = (e.target as HTMLElement).closest(".count-editor")!;
                         const input = div.querySelector("input")!;
                         const sid = Number(div.getAttribute("data-shelf-id"));
@@ -183,8 +199,11 @@ function ShelfSection(props: ShelfSectionProps) {
                         <div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onMove(item, props.shelf.id, count), 0); }}>Move</div>
                         {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
                         <Show when={!oos}><div class="kebab-item danger" onMouseDown={() => { setTimeout(() => props.onHardDelete(item), 0); }}>Delete</div></Show>
+                        {/* Restore only renders when a restore path exists;
+                            rowless/barcode-less out-of-stock items would
+                            otherwise show an entry that does nothing. */}
                         {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
-                        <Show when={oos}><div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onRestore(item), 0); }}>Restore</div></Show>
+                        <Show when={oos && canRestore(item)}><div class="kebab-item" onMouseDown={() => { setTimeout(() => props.onRestore(item), 0); }}>Restore</div></Show>
                       </div>
                     </Show>
                   </td>
@@ -225,6 +244,9 @@ export default function ItemTable() {
 
   // Per-row kebab state — a simple number tracking which rowKey is open
   const [openKebab, setOpenKebab] = createSignal(0);
+  // Table-level kebab (CSV export). Separate from the per-row menu so a
+  // global action is not duplicated on every item row.
+  const [tableKebabOpen, setTableKebabOpen] = createSignal(false);
 
   function toggleKebab(rowKey: number) {
     setOpenKebab(prev => prev === rowKey ? 0 : rowKey);
@@ -233,7 +255,7 @@ export default function ItemTable() {
   /** Compute bulk move data from selected items + current shelf filter */
   function getBulkMoveData(): BulkMoveItemData[] {
     const sids = new Set(selectedIds());
-    const sm = smap();
+    const sm = smap(shelves()[0]?.id ?? 1);
     const result: BulkMoveItemData[] = [];
     const filterShelf = selShelf();
     for (const item of items()) {
@@ -305,37 +327,74 @@ export default function ItemTable() {
   // one that persists.
   const countControllers = new Map<number, AbortController>();
 
+  // Pending debounced or in-flight count writes, keyed by rowId, each with
+  // the token of its latest scheduled edit. A reconcile GET waits until
+  // this map is empty: a PATCH for row A resolving used to launch
+  // loadItems() while row B's debounced PATCH was still unsent, so the GET
+  // read B's old server count and overwrote B's newer optimistic value
+  // (cross-row clobber). Waiting for every pending write to settle makes
+  // the reconcile read observe all of them.
+  const pendingWrites = new Map<number, number>();
+  let writeToken = 0;
+  let reconcileQueued = false;
+
+  function maybeReconcile() {
+    if (reconcileQueued && pendingWrites.size === 0) {
+      reconcileQueued = false;
+      loadItems();
+    }
+  }
+
+  function requestReconcile() {
+    reconcileQueued = true;
+    maybeReconcile();
+  }
+
   const countDebouncer = createPerKeyDebouncer((rowId: number, value: number) => {
+    const token = pendingWrites.get(rowId);
     const ctrl = new AbortController();
     countControllers.set(rowId, ctrl);
     api.setShelfCount(rowId, value, ctrl.signal)
-      .then(() => loadItems())
+      .then(() => {
+        if (token !== undefined && pendingWrites.get(rowId) === token) {
+          pendingWrites.delete(rowId);
+        }
+        requestReconcile();
+      })
       .catch((err) => {
         // A superseded tap aborted this PATCH: stay silent — no error flash
         // and no reload. The abort may surface either as a real AbortError
         // or as an api-layer rejection, so the controller signal is the
         // source of truth (request() also preserves the AbortError now).
         if (ctrl.signal.aborted || (err as Error).name === "AbortError") return;
+        if (token !== undefined && pendingWrites.get(rowId) === token) {
+          pendingWrites.delete(rowId);
+        }
         flashStatus("Failed to update count");
         // Reconcile the optimistic patch with the server — the row may no
         // longer exist (e.g. a 1→0 delete followed by a + inside the
         // debounce window), so a silent reload restores the truth.
-        loadItems();
+        requestReconcile();
       });
   }, 400);
   onCleanup(() => {
     countDebouncer.cancelAll();
     for (const ctrl of countControllers.values()) ctrl.abort();
     countControllers.clear();
+    pendingWrites.clear();
   });
 
   function updateCount(rowId: number, value: number) {
+    // Rowless out-of-stock placements have no ItemShelf row (rowId 0) to
+    // PATCH; Restore is their only write path.
+    if (rowId === 0) return;
     // Supersede anything already in flight for this row BEFORE applying the
     // new optimistic value: abort the old PATCH's response so its reload
     // cannot overwrite this tap, and invalidate in-flight loads so a reload
     // that started earlier cannot land a stale count (the bounce).
     countControllers.get(rowId)?.abort();
     invalidateLoads();
+    pendingWrites.set(rowId, ++writeToken);
     // Optimistic patch: update the store immediately so the count cell and
     // totals never lag the input while the PATCH is debounced in flight.
     // A zero value is kept in place — the silent reload reconciles with
@@ -381,6 +440,15 @@ export default function ItemTable() {
             <option value="">All Shelves</option>
             <For each={shelves()}>{(s: Shelf) => <option value={String(s.id)}>{s.name}</option>}</For>
           </select>
+          <div class="table-kebab" style={{"position":"relative"}}>
+            <button type="button" class="outline kebab-btn" aria-label="Table actions" onClick={() => setTableKebabOpen(prev => !prev)}>⋮</button>
+            <Show when={tableKebabOpen()}>
+              <div class="kebab-menu">
+                {/* eslint-disable-next-line no-restricted-globals -- defer past mousedown so the menu closes before the click fires */}
+                <div class="kebab-item" onMouseDown={() => { setTimeout(() => { setTableKebabOpen(false); void a.handleExport(); }, 0); }}>Export CSV</div>
+              </div>
+            </Show>
+          </div>
         </div>
       </div>
 
@@ -409,7 +477,7 @@ export default function ItemTable() {
                   stable component identity per shelf (regression fixed in ee8cc65). */}
               {/* eslint-disable-next-line solid/prefer-for -- see comment above; <For> here regressed solid-dnd shelf-drag lifecycle (ee8cc65) */}
               {vs().map((shelf: Shelf) => {
-                const sm = smap();
+                const sm = smap(shelves()[0]?.id ?? 1);
                 const si = getItems(shelf.id, sm);
                 const visible = si.filter(x => showOutOfStock() || x.count > 0);
                 return (

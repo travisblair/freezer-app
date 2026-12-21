@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { api } from "../api";
-import { selectedIds, setSelectedIds, clearSelection, bumpItemsVersion } from "../store";
+import { selectedIds, setSelectedIds, clearSelection, bumpItemsVersion, flashStatus } from "../store";
 import type { Item, DeleteAction } from "../types";
 
 export interface ItemActionsControls {
@@ -46,6 +46,9 @@ export function useItemActions(): ItemActionsControls {
       bumpItemsVersion();
     } catch (err) {
       if (import.meta.env.DEV) console.error("Delete failed", err);
+      // Production must see the failure: the modal already closed and the
+      // row is still there, so silence looked like a successful delete.
+      flashStatus("Failed to delete");
     }
   }
 
@@ -58,10 +61,16 @@ export function useItemActions(): ItemActionsControls {
         // Fallback: scan to restore — land on the item's remembered shelf
         // (where it lived before going out of stock), or shelf 1.
         await api.scan(item.barcodes[0].barcode, "increment", 1, item.lastShelfId ?? 1);
+      } else {
+        // Nothing to bump and no barcode to scan: return honestly instead
+        // of bumping the version for a no-op reload.
+        flashStatus("Cannot restore item");
+        return;
       }
       bumpItemsVersion();
     } catch (err) {
       if (import.meta.env.DEV) console.error("Restore failed", err);
+      flashStatus("Failed to restore");
     }
   }
 
@@ -72,10 +81,16 @@ export function useItemActions(): ItemActionsControls {
       const a = document.createElement("a");
       a.href = url;
       a.download = "freezer-inventory.csv";
+      // Attach before clicking and delay the revoke: Safari only reads the
+      // blob URL asynchronously, so an un-attached anchor + immediate
+      // revoke could produce an empty or failed download.
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch (err) {
       if (import.meta.env.DEV) console.error("Export failed", err);
+      flashStatus("Failed to export CSV");
     }
   }
 
