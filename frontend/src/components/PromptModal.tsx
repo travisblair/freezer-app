@@ -6,25 +6,39 @@ interface Props {
   initialValue?: string;
   placeholder?: string;
   saveLabel?: string;
-  onSave: (value: string) => void;
+  onSave: (value: string) => void | Promise<void>;
   onCancel: () => void;
 }
 
 /** Reusable modal for single text input forms (rename, create, etc.) */
 export default function PromptModal(props: Props) {
   const [value, setValue] = createSignal(props.initialValue || "");
+  const [saving, setSaving] = createSignal(false);
 
-  function handleSubmit(e: Event) {
+  async function handleSubmit(e: Event) {
     e.preventDefault();
+    // Guard before the awaits: two clicks before onSave settles used to
+    // fire two POST /api/lists and create duplicate lists (F9).
+    if (saving()) return;
     const v = value().trim();
     if (!v) return;
-    props.onSave(v);
+    setSaving(true);
+    try {
+      await props.onSave(v);
+    } catch {
+      // onSave owns error reporting (App flashes a status); keep the modal
+      // open and re-enable Save below so the user can retry.
+    } finally {
+      setSaving(false);
+    }
   }
 
   const footer = (
     <>
       <button type="button" class="secondary" onClick={() => props.onCancel()}>Cancel</button>
-      <button type="submit" form="prompt-form">{props.saveLabel || "Save"}</button>
+      <button type="submit" form="prompt-form" disabled={saving()} aria-busy={saving()}>
+        {props.saveLabel || "Save"}
+      </button>
     </>
   );
 
