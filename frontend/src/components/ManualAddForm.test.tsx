@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import ManualAddForm from "./ManualAddForm";
 import type { Item, Shelf } from "../types";
 import { LINK_SEARCH_DEBOUNCE_MS } from "../constants";
@@ -327,5 +328,150 @@ describe("ManualAddForm restock autocomplete", () => {
     // one tick after the resolution.
     await flush();
     expect(screen.queryByText(/Milk/)).toBeNull();
+  });
+});
+
+describe("ManualAddForm submit guard", () => {
+  beforeEach(() => {
+    vi.mocked(api.getShelves).mockReset();
+    vi.mocked(api.getShelves).mockResolvedValue([{ id: 1, name: "Shelf 1" } as Shelf]);
+    vi.mocked(api.create).mockReset();
+    vi.mocked(api.restock).mockReset();
+  });
+
+  it("ignores a second submit while the first create is in flight", async () => {
+    let resolveCreate!: (v: Item) => void;
+    vi.mocked(api.create).mockReturnValue(
+      new Promise<Item>((res) => {
+        resolveCreate = res;
+      }),
+    );
+
+    render(() => <ManualAddForm listId={1} />);
+    openForm();
+    await flush(); // shelves load
+    const input = screen.getByPlaceholderText("e.g. Chicken Breast");
+    fireEvent.input(input, { target: { value: "Milk" } });
+    const form = input.closest("form")!;
+    const submitBtn = screen.getByRole("button", { name: "Add Item" }) as HTMLButtonElement;
+
+    // Double-click / Enter-repeat before the first request resolves.
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create).toHaveBeenCalledWith(null, "Milk", 1, 1);
+    expect(submitBtn.disabled).toBe(true);
+
+    resolveCreate({ id: 9, name: "Milk" } as Item);
+    await flush();
+
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.input(input, { target: { value: "Eggs" } });
+    fireEvent.submit(form);
+    expect(api.create).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ManualAddForm list switching", () => {
+  beforeEach(() => {
+    vi.mocked(api.getShelves).mockReset();
+    vi.mocked(api.create).mockReset();
+  });
+
+  it("reloads shelves and re-points the shelf selection when listId changes while open", async () => {
+    vi.mocked(api.getShelves).mockImplementation(async (listId?: number) =>
+      listId === 1
+        ? [{ id: 1, name: "Freezer Shelf", listId: 1 } as Shelf]
+        : [{ id: 2, name: "Pantry Shelf", listId: 2 } as Shelf],
+    );
+    vi.mocked(api.create).mockResolvedValue({ id: 9, name: "Milk" } as Item);
+
+    const [listId, setListId] = createSignal(1);
+    render(() => <ManualAddForm listId={listId()} />);
+    openForm();
+    await vi.waitFor(() => {
+      expect(api.getShelves).toHaveBeenCalledWith(1);
+      expect(screen.getByRole("combobox").textContent).toContain("Freezer Shelf");
+    });
+
+    setListId(2);
+
+    await vi.waitFor(() => {
+      expect(api.getShelves).toHaveBeenCalledWith(2);
+      expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("2");
+    });
+    expect(screen.getByRole("combobox").textContent).toContain("Pantry Shelf");
+    expect(screen.getByRole("combobox").textContent).not.toContain("Freezer Shelf");
+
+    // The submit must target the new list's shelf, not the old one.
+    const input = screen.getByPlaceholderText("e.g. Chicken Breast");
+    fireEvent.input(input, { target: { value: "Milk" } });
+    fireEvent.submit(input.closest("form")!);
+    await flush();
+    expect(api.create).toHaveBeenCalledWith(null, "Milk", 1, 2);
+  });
+
+  it("ignores a stale shelves response from the previous list", async () => {
+    let resolveFirst!: (v: Shelf[]) => void;
+    vi.mocked(api.getShelves)
+      .mockReturnValueOnce(
+        new Promise<Shelf[]>((res) => {
+          resolveFirst = res;
+        }),
+      )
+      .mockResolvedValueOnce([{ id: 2, name: "Pantry Shelf", listId: 2 } as Shelf]);
+
+    const [listId, setListId] = createSignal(1);
+    render(() => <ManualAddForm listId={listId()} />);
+    openForm(); // starts list 1 fetch (still pending)
+    setListId(2); // triggers list 2 fetch (resolves first)
+
+    await vi.waitFor(() => expect(api.getShelves).toHaveBeenCalledWith(2));
+    await flush();
+    expect(screen.getByRole("combobox").textContent).toContain("Pantry Shelf");
+
+    resolveFirst([{ id: 1, name: "Freezer Shelf", listId: 1 } as Shelf]);
+    await flush();
+
+    const select = screen.getByRole("combobox") as HTMLSelectElement;
+    expect(select.textContent).toContain("Pantry Shelf");
+    expect(select.textContent).not.toContain("Freezer Shelf");
+    expect(select.value).toBe("2");
+  });
+});
+
+describe("ManualAddForm search errors", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows an error line with retry instead of 'No items found', and retries on click", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.searchItems).mockReset();
+    vi.mocked(api.searchItems).mockRejectedValueOnce(new Error("network down"));
+
+    render(() => <ManualAddForm listId={1} />);
+    openForm();
+    const input = screen.getByPlaceholderText("e.g. Chicken Breast");
+    fireEvent.input(input, { target: { value: "milk" } });
+    await vi.advanceTimersByTimeAsync(LINK_SEARCH_DEBOUNCE_MS);
+    await flush();
+
+    expect(screen.getByText(/Search failed/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByText('No items found for "milk"')).toBeNull();
+
+    vi.mocked(api.searchItems).mockResolvedValueOnce([
+      { id: 1, name: "Milk", shelves: [] } as Item,
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+
+    expect(api.searchItems).toHaveBeenCalledTimes(2);
+    expect(api.searchItems).toHaveBeenLastCalledWith("milk");
+    expect(screen.queryByText(/Search failed/)).toBeNull();
+    expect(screen.getByText(/Milk/)).toBeTruthy();
+    expect(screen.queryByText('No items found for "milk"')).toBeNull();
   });
 });

@@ -11,6 +11,12 @@ vi.mock("../api", () => ({
 
 import { api } from "../api";
 
+async function flush() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 describe("LinkBarcode", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -48,5 +54,70 @@ describe("LinkBarcode", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(screen.queryByText(/Milk/)).toBeNull();
+  });
+
+  it("clears the selection when the query changes or is cleared", async () => {
+    vi.mocked(api.searchItems).mockResolvedValue([
+      { id: 1, name: "Milk", shelves: [] } as Item,
+    ]);
+    const onConfirm = vi.fn();
+    render(() => <LinkBarcode barcode="X" onConfirm={onConfirm} onCancel={() => {}} />);
+    const input = screen.getByPlaceholderText("Type a name to find the item...");
+    const linkBtn = screen.getByRole("button", { name: "Link & Add" }) as HTMLButtonElement;
+
+    fireEvent.input(input, { target: { value: "milk" } });
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    fireEvent.click(screen.getByRole("radio")); // select Milk
+    expect(linkBtn.disabled).toBe(false);
+
+    // Query change replaces the results: selection must drop immediately so
+    // the hidden Milk cannot be linked to the scanned barcode.
+    vi.mocked(api.searchItems).mockResolvedValue([
+      { id: 2, name: "Chicken", shelves: [] } as Item,
+    ]);
+    fireEvent.input(input, { target: { value: "chicken" } });
+    expect(linkBtn.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    expect(screen.getByText("Chicken")).toBeTruthy();
+    expect(screen.queryByText("Milk")).toBeNull();
+    expect(linkBtn.disabled).toBe(true);
+    fireEvent.click(linkBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    // Clear path: re-select the visible item, then empty the box.
+    fireEvent.click(screen.getByRole("radio"));
+    expect(linkBtn.disabled).toBe(false);
+    fireEvent.input(input, { target: { value: "" } });
+    expect(linkBtn.disabled).toBe(true);
+    fireEvent.click(linkBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("shows an error line with retry instead of 'No items found', and retries on click", async () => {
+    vi.mocked(api.searchItems).mockRejectedValueOnce(new Error("network down"));
+    render(() => <LinkBarcode barcode="X" onConfirm={() => {}} onCancel={() => {}} />);
+    const input = screen.getByPlaceholderText("Type a name to find the item...");
+
+    fireEvent.input(input, { target: { value: "milk" } });
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+
+    expect(screen.getByText(/Search failed/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByText('No items found for "milk"')).toBeNull();
+
+    vi.mocked(api.searchItems).mockResolvedValueOnce([
+      { id: 1, name: "Milk", shelves: [] } as Item,
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+
+    expect(api.searchItems).toHaveBeenCalledTimes(2);
+    expect(api.searchItems).toHaveBeenLastCalledWith("milk");
+    expect(screen.queryByText(/Search failed/)).toBeNull();
+    expect(screen.getByText("Milk")).toBeTruthy();
+    expect(screen.queryByText('No items found for "milk"')).toBeNull();
   });
 });
