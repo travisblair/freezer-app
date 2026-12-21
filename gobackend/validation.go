@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 const (
 	maxNameLength   = 100
@@ -9,9 +12,12 @@ const (
 )
 
 // validName returns the trimmed name and true if non-empty and ≤ maxNameLength.
+// Length is counted in runes, not bytes: handler errors promise "≤ 100 chars",
+// and len() rejected a 60-rune CJK/emoji name (120–240 bytes) while accepting
+// 100 ASCII bytes — same limit, different meaning per script.
 func validName(name string) (string, bool) {
 	n := strings.TrimSpace(name)
-	return n, len(n) > 0 && len(n) <= maxNameLength
+	return n, n != "" && utf8.RuneCountInString(n) <= maxNameLength
 }
 
 // validQty returns true if n is 1–9999 (for create/scan).
@@ -30,7 +36,8 @@ func validMode(m string) bool {
 }
 
 // validBarcode returns the trimmed barcode and true if non-empty and ≤ 255.
+// Runes, not bytes, for the same reason as validName (error text says chars).
 func validBarcode(b string) (string, bool) {
 	bc := strings.TrimSpace(b)
-	return bc, len(bc) > 0 && len(bc) <= 255
+	return bc, bc != "" && utf8.RuneCountInString(bc) <= 255
 }
