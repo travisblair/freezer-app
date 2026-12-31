@@ -34,7 +34,7 @@ func TestRestockCreatesRowForOutOfStockItem(t *testing.T) {
 	}
 
 	// Precondition: the item now has no shelf rows at all.
-	check := doJSON(t, ts, "GET", "/api/item/RESTOCK-OOS-1", nil, true)
+	check := doJSON(t, ts, "GET", "/api/item/barcode/RESTOCK-OOS-1", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, check, &lookup)
 	pre := lookup["item"].(map[string]interface{})
@@ -159,7 +159,7 @@ func TestRestockUnknownShelfReturns400(t *testing.T) {
 	}
 
 	// The failed restock must not have created or bumped any shelf row.
-	check := doJSON(t, ts, "GET", "/api/item/RESTOCK-BAD-1", nil, true)
+	check := doJSON(t, ts, "GET", "/api/item/barcode/RESTOCK-BAD-1", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, check, &lookup)
 	got := lookup["item"].(map[string]interface{})

@@ -380,7 +380,7 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 
 	// Auth-protected read endpoints
 	mux.Handle("GET /api/items", requireAuth(db, http.HandlerFunc(handleListItems(db))))
-	mux.Handle("GET /api/item/{barcode}", requireAuth(db, http.HandlerFunc(handleLookupBarcode(db))))
+	mux.Handle("GET /api/item/barcode/{barcode}", requireAuth(db, http.HandlerFunc(handleLookupBarcode(db))))
 	mux.Handle("GET /api/search-items", requireAuth(db, http.HandlerFunc(handleSearchItems(db))))
 	mux.Handle("GET /api/export", requireAuth(db, http.HandlerFunc(handleExport(db))))
 
@@ -391,7 +391,7 @@ func setupRoutes(mux *http.ServeMux, db *gorm.DB) {
 	mux.Handle("POST /api/item/link-barcode", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleLinkBarcode(db))))))
 	mux.Handle("PATCH /api/item/{id}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleUpdateItem(db))))))
 	mux.Handle("POST /api/items/bulk-delete", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleBulkDelete(db))))))
-	mux.Handle("DELETE /api/item/{barcode}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleDeleteByBarcode(db))))))
+	mux.Handle("DELETE /api/item/barcode/{barcode}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleDeleteByBarcode(db))))))
 	mux.Handle("DELETE /api/item/hard/{id}", requireAuth(db, globalRateLimit(csrfProtect(http.HandlerFunc(handleHardDelete(db))))))
 
 	// Shelf endpoints

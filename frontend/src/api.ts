@@ -97,7 +97,7 @@ export const api = {
   // ── Items ──────────────────────────────────────────────────────────
 
   getItem(barcode: string): Promise<LookupResult> {
-    return request<LookupResult>(`/item/${encodeURIComponent(barcode)}`);
+    return request<LookupResult>(`/item/barcode/${encodeURIComponent(barcode)}`);
   },
 
   getItems(showOutOfStock = false, search = ""): Promise<Item[]> {
@@ -154,7 +154,7 @@ export const api = {
   },
 
   deleteByBarcode(barcode: string): Promise<DeleteResult> {
-    return request<DeleteResult>(`/item/${encodeURIComponent(barcode)}`, {
+    return request<DeleteResult>(`/item/barcode/${encodeURIComponent(barcode)}`, {
       method: "DELETE",
     });
   },

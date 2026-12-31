@@ -227,7 +227,7 @@ test.describe("Scanner — Feedback Display", () => {
   test("shows error feedback (✘) after a failed scan lookup", async ({ page }) => {
     await setupApiMocks(page, cloneItems());
     // Registered after setupApiMocks so this override wins for the lookup.
-    await page.route("**/api/item/BOOM-1", (route) =>
+    await page.route("**/api/item/barcode/BOOM-1", (route) =>
       route.fulfill({
         status: 500,
         contentType: "application/json",
