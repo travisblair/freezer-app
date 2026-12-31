@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -463,6 +464,10 @@ func requireAuth(db *gorm.DB, next http.Handler) http.Handler {
 // Requires Content-Type: application/json for POST/PUT/PATCH/DELETE requests.
 // Simple forms cannot set this header across origins without a CORS preflight,
 // providing effective CSRF defense when combined with SameSite=Strict cookies.
+// On top of that it rejects cross-site browser requests outright: a present
+// Origin must be same-origin with the request or accepted by trustedOrigin,
+// and a missing Origin must not carry Sec-Fetch-Site: cross-site. Requests
+// with neither header (curl/CLI clients) pass through.
 // Request body size is capped separately by requestSizeLimitMiddleware in main.go.
 func csrfProtect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -479,7 +484,45 @@ func csrfProtect(next http.Handler) http.Handler {
 				})
 				return
 			}
+			if origin := r.Header.Get("Origin"); origin != "" {
+				if !originAllowed(r, origin) {
+					writeJSON(w, http.StatusForbidden, map[string]string{
+						"error": "origin not allowed",
+					})
+					return
+				}
+			} else if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				// No Origin to inspect, but the browser reports the request
+				// is cross-site — reject it as defense-in-depth.
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "cross-site request not allowed",
+				})
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originAllowed reports whether the Origin header value is acceptable for
+// this request. "null" (sandboxed iframes, data: URLs) is always rejected.
+// An origin is allowed when it is same-origin with the request — matching
+// scheme (https via TLS or a trusted-proxy X-Forwarded-Proto) and Host
+// (host:port, case-insensitive) — or when the existing trustedOrigin CORS
+// allowlist accepts it (local dev, private-LAN IPs, TRUSTED_ORIGIN).
+func originAllowed(r *http.Request, origin string) bool {
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err == nil && u.Host != "" {
+		scheme := "http"
+		if isSecure(r) {
+			scheme = "https"
+		}
+		if strings.EqualFold(u.Scheme, scheme) && strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	return trustedOrigin(origin)
 }
