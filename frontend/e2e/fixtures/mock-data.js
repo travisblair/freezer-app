@@ -225,8 +225,8 @@ export async function setupApiMocks(page, initialItems = null) {
     });
   });
 
-  // GET /api/item/:barcode
-  await page.route(/\/api\/item\/(?!bulk-delete|create|scan|link-barcode|hard)([A-Za-z0-9_%.-]+)$/, (route) => {
+  // GET /api/item/barcode/:barcode
+  await page.route(/\/api\/item\/barcode\/([A-Za-z0-9_%.-]+)$/, (route) => {
     const barcode = route.request().url().split("/").pop();
     const item = findItemByBarcode(dbItems, barcode);
     route.fulfill({
@@ -551,8 +551,8 @@ export async function setupApiMocks(page, initialItems = null) {
     });
   });
 
-  // DELETE /api/item/:barcode
-  await page.route(/\/api\/item\/([A-Za-z0-9_-]+)$/, async (route) => {
+  // DELETE /api/item/barcode/:barcode
+  await page.route(/\/api\/item\/barcode\/([A-Za-z0-9_-]+)$/, async (route) => {
     if (route.request().method() !== "DELETE") return route.fallback();
     const barcode = route.request().url().split("/").pop();
     const item = findItemByBarcode(dbItems, barcode);

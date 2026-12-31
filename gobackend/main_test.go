@@ -254,7 +254,7 @@ func TestLookupByBarcode(t *testing.T) {
 		"name": "Chicken Breast", "barcode": "LOOK-001", "quantity": 3, "shelfId": 1,
 	}, true)
 
-	req, _ := http.NewRequest("GET", ts.URL+"/api/item/LOOK-001", nil)
+	req, _ := http.NewRequest("GET", ts.URL+"/api/item/barcode/LOOK-001", nil)
 	req.AddCookie(authCookie())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -274,7 +274,7 @@ func TestLookupUnknownBarcode(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 
-	req, _ := http.NewRequest("GET", ts.URL+"/api/item/NONEXISTENT", nil)
+	req, _ := http.NewRequest("GET", ts.URL+"/api/item/barcode/NONEXISTENT", nil)
 	req.AddCookie(authCookie())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -357,7 +357,7 @@ func TestScanOverDecrementRejected(t *testing.T) {
 	}
 
 	// The row must still hold the original count.
-	check := doJSON(t, ts, "GET", "/api/item/SCAN-003", nil, true)
+	check := doJSON(t, ts, "GET", "/api/item/barcode/SCAN-003", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, check, &lookup)
 	item := lookup["item"].(map[string]interface{})
@@ -1059,7 +1059,7 @@ func TestDeleteShelfMovesItems(t *testing.T) {
 	}
 
 	// Verify item is still findable via barcode (moved to Shelf 1)
-	req, _ := http.NewRequest("GET", ts.URL+"/api/item/MOVE-TEST", nil)
+	req, _ := http.NewRequest("GET", ts.URL+"/api/item/barcode/MOVE-TEST", nil)
 	req.AddCookie(authCookie())
 	resp, _ = http.DefaultClient.Do(req)
 	var result map[string]interface{}
@@ -1183,7 +1183,7 @@ func TestItemOnMultipleShelves(t *testing.T) {
 	}, true)
 
 	// Verify item has two shelf entries
-	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/item/MULTI-001", ts.URL), nil)
+	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/item/barcode/MULTI-001", ts.URL), nil)
 	req.AddCookie(authCookie())
 	resp, _ = http.DefaultClient.Do(req)
 	var lookup map[string]interface{}
@@ -1392,7 +1392,7 @@ func TestDeleteByBarcodeAuditUsesItemName(t *testing.T) {
 	var item Item
 	decodeJSON(t, resp, &item)
 
-	resp = doJSON(t, ts, "DELETE", "/api/item/1234567890123", nil, true)
+	resp = doJSON(t, ts, "DELETE", "/api/item/barcode/1234567890123", nil, true)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete by barcode: expected 200, got %d", resp.StatusCode)
 	}
@@ -1609,7 +1609,7 @@ func TestDeleteListOrphanSweepIsScoped(t *testing.T) {
 	}
 
 	// Survivor still resolvable by barcode (item + barcode survived).
-	req, _ = http.NewRequest("GET", ts.URL+"/api/item/SCOPE001", nil)
+	req, _ = http.NewRequest("GET", ts.URL+"/api/item/barcode/SCOPE001", nil)
 	req.AddCookie(authCookie())
 	resp, _ = http.DefaultClient.Do(req)
 	var lookup map[string]interface{}
@@ -1963,7 +1963,7 @@ func TestLookupReturnsLastShelfID(t *testing.T) {
 		"barcode": "LSS-LOOKUP", "mode": "increment", "quantity": 1, "shelfId": s2.ID,
 	}, true)
 
-	resp = doJSON(t, ts, "GET", "/api/item/LSS-LOOKUP", nil, true)
+	resp = doJSON(t, ts, "GET", "/api/item/barcode/LSS-LOOKUP", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, resp, &lookup)
 	it := lookup["item"].(map[string]interface{})
@@ -1996,7 +1996,7 @@ func TestLookupClearsDanglingLastShelfID(t *testing.T) {
 		t.Fatalf("expected 200 deleting shelf 2, got %d", resp.StatusCode)
 	}
 
-	resp = doJSON(t, ts, "GET", "/api/item/LSS-DANGLE", nil, true)
+	resp = doJSON(t, ts, "GET", "/api/item/barcode/LSS-DANGLE", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, resp, &lookup)
 	it := lookup["item"].(map[string]interface{})
@@ -2028,7 +2028,7 @@ func TestMoveSetsLastShelfID(t *testing.T) {
 		t.Fatalf("expected 200 on move, got %d", resp.StatusCode)
 	}
 
-	resp = doJSON(t, ts, "GET", "/api/item/LSS-MOVE", nil, true)
+	resp = doJSON(t, ts, "GET", "/api/item/barcode/LSS-MOVE", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, resp, &lookup)
 	it := lookup["item"].(map[string]interface{})
@@ -2066,7 +2066,7 @@ func TestSetShelfCountSetsLastShelfID(t *testing.T) {
 		t.Fatalf("expected 200 on set-count, got %d", resp.StatusCode)
 	}
 
-	resp = doJSON(t, ts, "GET", "/api/item/LSS-COUNT", nil, true)
+	resp = doJSON(t, ts, "GET", "/api/item/barcode/LSS-COUNT", nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, resp, &lookup)
 	it := lookup["item"].(map[string]interface{})

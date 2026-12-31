@@ -35,3 +35,34 @@ describe("api.getNotifications wire contract", () => {
     expect(calls[1]).toContain("since=2026-09-29T00%3A00%3A00.000Z");
   });
 });
+
+describe("api item barcode route contract", () => {
+  it("getItem uses the static /item/barcode/ prefix", async () => {
+    const calls = stubFetch();
+    await api.getItem("ABC-123");
+    expect(calls).toEqual(["/api/item/barcode/ABC-123"]);
+    await api.getItem("A/B C");
+    expect(calls[1]).toBe("/api/item/barcode/A%2FB%20C");
+  });
+
+  it("deleteByBarcode uses the static /item/barcode/ prefix with DELETE", async () => {
+    const calls: string[] = [];
+    const methods: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(String(input));
+        methods.push(init?.method ?? "GET");
+        return {
+          ok: true,
+          status: 200,
+          headers: jsonHeaders,
+          json: async () => ({ deleted: true }),
+        };
+      }),
+    );
+    await api.deleteByBarcode("ABC-123");
+    expect(calls).toEqual(["/api/item/barcode/ABC-123"]);
+    expect(methods).toEqual(["DELETE"]);
+  });
+});

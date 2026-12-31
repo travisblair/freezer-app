@@ -394,7 +394,7 @@ func TestDeleteShelfMergesIntoLowestPosition(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	resp = doJSON(t, ts, "GET", "/api/item/"+barcode, nil, true)
+	resp = doJSON(t, ts, "GET", "/api/item/barcode/"+barcode, nil, true)
 	var lookup struct {
 		Found bool `json:"found"`
 		Item  Item `json:"item"`

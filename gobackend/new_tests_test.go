@@ -323,7 +323,7 @@ func TestBulkDeleteRemovesZeroRows(t *testing.T) {
 	// The ItemShelf row must be DELETED, not left as a zero-count ghost —
 	// scan/setCount/moveItem all delete at zero; bulkDelete must too. The
 	// lookup preloads Shelves, so a ghost would show up as a zero-count entry.
-	lookupResp := doJSON(t, ts, "GET", "/api/item/"+barcode, nil, true)
+	lookupResp := doJSON(t, ts, "GET", "/api/item/barcode/"+barcode, nil, true)
 	var lookup map[string]interface{}
 	decodeJSON(t, lookupResp, &lookup)
 	item := lookup["item"].(map[string]interface{})
