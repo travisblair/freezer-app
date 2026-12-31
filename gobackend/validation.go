@@ -9,6 +9,11 @@ const (
 	maxNameLength   = 100
 	maxQuantity     = 9999
 	maxSearchLength = 200
+
+	// msgCountRange is the single user-facing message for any count
+	// outside 0–9999 (direct PATCH and every increment path that would
+	// push a stored count past the ceiling).
+	msgCountRange = "count must be 0–9999"
 )
 
 // validName returns the trimmed name and true if non-empty and ≤ maxNameLength.

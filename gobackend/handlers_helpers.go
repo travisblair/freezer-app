@@ -10,6 +10,7 @@ import (
 // classify by string-matching error text).
 var (
 	ErrInsufficientCount      = errors.New("insufficient count")
+	ErrCountCeiling           = errors.New("count ceiling exceeded")
 	ErrShelfNotFound          = errors.New("shelf not found")
 	ErrConcurrentModification = errors.New("concurrent modification")
 )
@@ -39,10 +40,25 @@ func findOrCreateShelfRow(tx *gorm.DB, itemID, shelfID uint) (*ItemShelf, bool, 
 }
 
 // applyCountDelta atomically adds delta (negative for decrements) to the
-// row's count, clamps at zero via MAX(0, ...), then deletes the row when
-// the re-read count is zero — the zero-count invariant shared with
+// row's count. Increments are bounded by maxQuantity: the UPDATE is
+// conditional, so a stored count can never be raised above 9999 and
+// ErrCountCeiling is returned when the ceiling blocks the row update.
+// Decrements clamp at zero via MAX(0, ...), then delete the row when the
+// re-read count is zero — the zero-count invariant shared with
 // handleSetShelfCount and handleMoveItem.
 func applyCountDelta(tx *gorm.DB, rowID uint, delta int) error {
+	if delta > 0 {
+		result := tx.Model(&ItemShelf{}).
+			Where("id = ? AND count + ? <= ?", rowID, delta, maxQuantity).
+			Update("count", gorm.Expr("count + ?", delta))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrCountCeiling
+		}
+		return nil
+	}
 	if err := tx.Model(&ItemShelf{ID: rowID}).Update("count",
 		gorm.Expr("MAX(0, count + ?)", delta)).Error; err != nil {
 		return err
