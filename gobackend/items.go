@@ -270,6 +270,10 @@ func handleScan(db *gorm.DB) http.HandlerFunc {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 				return
 			}
+			if errors.Is(err, ErrCountCeiling) {
+				errorJSON(w, http.StatusBadRequest, msgCountRange)
+				return
+			}
 			GetLogger().Error("scan transaction failed: %v", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "scan update failed"})
 			return
@@ -375,6 +379,10 @@ func handleRestock(db *gorm.DB) http.HandlerFunc {
 			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				errorJSON(w, http.StatusBadRequest, "shelf does not exist")
+				return
+			}
+			if errors.Is(err, ErrCountCeiling) {
+				errorJSON(w, http.StatusBadRequest, msgCountRange)
 				return
 			}
 			GetLogger().Error("restock transaction failed: %v", err)

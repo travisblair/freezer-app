@@ -250,9 +250,17 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 				lookupErr := tx.Where("item_id = ? AND shelf_id = ?", is.ItemID, defaultShelf.ID).First(&existing).Error
 				switch {
 				case lookupErr == nil:
-					// Already on default shelf — merge counts
-					if err := tx.Model(&existing).Update("count", gorm.Expr("count + ?", is.Count)).Error; err != nil {
-						return err
+					// Already on default shelf — merge counts, bounded by the
+					// same 9999 ceiling as every other count increase. A
+					// ceiling failure rolls back the whole delete.
+					result := tx.Model(&ItemShelf{}).
+						Where("id = ? AND count + ? <= ?", existing.ID, is.Count, maxQuantity).
+						Update("count", gorm.Expr("count + ?", is.Count))
+					if result.Error != nil {
+						return result.Error
+					}
+					if result.RowsAffected == 0 {
+						return ErrCountCeiling
 					}
 					if err := tx.Delete(&is).Error; err != nil {
 						return err
@@ -285,6 +293,8 @@ func handleDeleteShelf(db *gorm.DB) http.HandlerFunc {
 				errorJSON(w, http.StatusInternalServerError, "no default shelf found for this list")
 			case errors.Is(err, errDeleteDefaultShelf):
 				errorJSON(w, http.StatusBadRequest, "cannot delete the default shelf")
+			case errors.Is(err, ErrCountCeiling):
+				errorJSON(w, http.StatusBadRequest, msgCountRange)
 			case errors.Is(err, gorm.ErrRecordNotFound):
 				errorJSON(w, http.StatusNotFound, "shelf not found")
 			default:
@@ -423,7 +433,7 @@ func handleSetShelfCount(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 		if !validCount(*body.Count) {
-			errorJSON(w, http.StatusBadRequest, "count must be 0–9999")
+			errorJSON(w, http.StatusBadRequest, msgCountRange)
 			return
 		}
 
@@ -557,10 +567,20 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 			lookupErr := tx.Where("item_id = ? AND shelf_id = ?", body.ItemID, body.TargetShelfID).First(&target).Error
 			switch {
 			case lookupErr == nil:
-				if err := tx.Model(&target).Update("count", gorm.Expr("count + ?", qty)).Error; err != nil {
-					return err
+				// Conditional increment: same 9999 ceiling as direct PATCH.
+				// A blocked update rolls back the source decrement above.
+				result := tx.Model(&ItemShelf{}).
+					Where("id = ? AND count + ? <= ?", target.ID, qty, maxQuantity).
+					Update("count", gorm.Expr("count + ?", qty))
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					return ErrCountCeiling
 				}
 			case errors.Is(lookupErr, gorm.ErrRecordNotFound):
+				// qty is validated by validQty (1–maxQuantity), so a new
+				// target row starts within the ceiling.
 				if err := tx.Create(&ItemShelf{ItemID: body.ItemID, ShelfID: body.TargetShelfID, Count: qty}).Error; err != nil {
 					return err
 				}
@@ -583,6 +603,10 @@ func handleMoveItem(db *gorm.DB) http.HandlerFunc {
 			}
 			if errors.Is(err, ErrShelfNotFound) {
 				errorJSON(w, http.StatusBadRequest, "source or target shelf does not exist")
+				return
+			}
+			if errors.Is(err, ErrCountCeiling) {
+				errorJSON(w, http.StatusBadRequest, msgCountRange)
 				return
 			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
