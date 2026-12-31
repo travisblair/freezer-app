@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -11,13 +12,26 @@ const (
 	maxSearchLength = 200
 )
 
-// validName returns the trimmed name and true if non-empty and ≤ maxNameLength.
-// Length is counted in runes, not bytes: handler errors promise "≤ 100 chars",
-// and len() rejected a 60-rune CJK/emoji name (120–240 bytes) while accepting
-// 100 ASCII bytes — same limit, different meaning per script.
+// hasControlRune reports whether s contains a Unicode control rune
+// (C0, DEL, or C1 — including NUL, newline, and tab). Control characters
+// make stored values unsafe for CSV export and other consumers.
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// validName returns the trimmed name and true if non-empty, ≤ maxNameLength,
+// and free of control characters. Length is counted in runes, not bytes:
+// handler errors promise "≤ 100 chars", and len() rejected a 60-rune
+// CJK/emoji name (120–240 bytes) while accepting 100 ASCII bytes — same
+// limit, different meaning per script.
 func validName(name string) (string, bool) {
 	n := strings.TrimSpace(name)
-	return n, n != "" && utf8.RuneCountInString(n) <= maxNameLength
+	return n, n != "" && utf8.RuneCountInString(n) <= maxNameLength && !hasControlRune(n)
 }
 
 // validQty returns true if n is 1–9999 (for create/scan).
@@ -35,9 +49,10 @@ func validMode(m string) bool {
 	return m == "increment" || m == "decrement"
 }
 
-// validBarcode returns the trimmed barcode and true if non-empty and ≤ 255.
-// Runes, not bytes, for the same reason as validName (error text says chars).
+// validBarcode returns the trimmed barcode and true if non-empty, ≤ 255,
+// and free of control characters. Runes, not bytes, for the same reason
+// as validName (error text says chars).
 func validBarcode(b string) (string, bool) {
 	bc := strings.TrimSpace(b)
-	return bc, bc != "" && utf8.RuneCountInString(bc) <= 255
+	return bc, bc != "" && utf8.RuneCountInString(bc) <= 255 && !hasControlRune(bc)
 }
